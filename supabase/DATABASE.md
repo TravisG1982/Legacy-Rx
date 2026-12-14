@@ -18,6 +18,12 @@ Status as of October 26, 2026. Target Supabase project: **Legacy Rx**, project I
 
 Following the user-reported code/environment release, public receiver HTTP/storage QA passed on November 17, 2026. All four events, both consultation outcomes, sequential/concurrent repeats and safe negative cases were exercised; anonymous reads of both tables were denied. Two clearly marked synthetic test registry rows and 10 test receipts, including five possible-repeat flags, are intentionally retained. They have no business-order linkage or Beluga creation timestamp and are not vendor-created staging visits. This supersedes the empty-table/not-deployed checkpoint above; that earlier verification remains historical. No schema/grant changes, Beluga API calls, real patient information or payment operations were involved. Vendor-origin delivery and full clinical/payment acceptance remain pending.
 
+**Beluga visit creation (local migration, hosted application pending)**
+
+`20261130120000_beluga_visit_creation.sql` adds a restricted `form_link` to confirmed visits and makes each `staging_runner_` test reference unique. It preserves the November 17 migration, receipt behavior and previous synthetic fixtures. The service claims `pending` as `uncertain` before the first POST. Subsequent attempts for the same masterId use GET. A successful creation stores the HTTPS form link and confirmation timestamp. Readback can confirm creation but its documented response omits the link, so the recovered record can have a null `form_link`. Treat the stored link as sensitive. DOB stays in the short-lived encrypted assessment session and is excluded from this registry and lead records.
+
+On November 30, 2026, `20261130120000` was applied to the production Legacy Rx Supabase project through the SQL Editor. The stored migration source, column, unique partial index, RLS and access checks passed. A rolled-back service-role test verified link validation, staging-slot uniqueness and the existing webhook receipt RPC. No temporary visits or receipts remained.
+
 | Table | Purpose | Key fields and constraints |
 | --- | --- | --- |
 | `funnel_leads` | Early intake data and contact consent. | `id` is a UUID primary key; `session_id` is required and unique. Includes name, email, phone, state, `age_18` and `on_glp1` answers, separate operational and marketing email consent flags, SMS consent flags, `stage`, `created_at`, and `updated_at`. |

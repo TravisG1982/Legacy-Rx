@@ -38,12 +38,39 @@ beforeAll(async () => {
   await db.exec(
     readFileSync("supabase/migrations/20261117120000_beluga_webhook_receiver.sql", "utf8"),
   );
+  await db.exec(
+    readFileSync("supabase/migrations/20261130120000_beluga_visit_creation.sql", "utf8"),
+  );
 });
 afterAll(async () => {
   await db.close();
 });
 
 describe("Beluga receipt SQL (real migration, synthetic data)", () => {
+  it("keeps staging slots unique and stores the hosted URL only with a confirmed visit", async () => {
+    const sql =
+      "insert into beluga_visits(master_id,environment,test_reference) values($1,'test',$2)";
+    await db.query(sql, ["slot1", "staging_runner_batch_1"]);
+    await db.query(sql, ["slot2", "staging_runner_batch_2"]);
+    await expect(db.query(sql, ["duplicate_slot", "staging_runner_batch_1"])).rejects.toThrow();
+    await expect(
+      db.exec(
+        "update beluga_visits set form_link = 'https://example.test/test' where master_id = 'slot1'",
+      ),
+    ).rejects.toThrow();
+    await db.exec("set role service_role");
+    try {
+      await db.exec(
+        "update beluga_visits set creation_status = 'created', beluga_created_at = now(), form_link = 'https://example.test/test' where master_id = 'slot1'",
+      );
+      expect(
+        (await db.query("select form_link from beluga_visits where master_id = 'slot1'")).rows,
+      ).toEqual([{ form_link: "https://example.test/test" }]);
+    } finally {
+      await db.exec("reset role");
+    }
+  });
+
   it("retains all identical deliveries, including concurrent requests, with possible-repeat flags", async () => {
     await reserve("repeat");
     const results = await Promise.all(Array.from({ length: 5 }, () => receive(base("repeat"))));

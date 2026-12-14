@@ -1,6 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { supabaseAdmin } from "@/integrations/supabase/client.server";
+import { supabaseAdmin } from "../integrations/supabase/client.server.ts";
 
 export const MAX_BELUGA_BODY_BYTES = 256 * 1024;
 const Environment = z.enum(["test", "live"]);

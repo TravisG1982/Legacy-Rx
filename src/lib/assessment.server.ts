@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { useSession } from "@tanstack/react-start/server";
 import { MED_INFO, type MedKey, type Track } from "./legacyrx-data";
+import { dateOfBirthStatus } from "./date-of-birth";
 
 const MAX_AGE_SECONDS = 30 * 60;
 
@@ -9,6 +10,7 @@ type AssessmentSession = {
   emailDigest?: string;
   step?: 2 | 3;
   expiresAt?: number;
+  dateOfBirth?: string | null;
 };
 
 function sessionSecret(): string {
@@ -45,13 +47,21 @@ function sameDigest(a: string | undefined, b: string): boolean {
   return timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
 }
 
-export async function beginAssessment(track: Track, email: string) {
+function hasRequiredDob(track: Track, value?: string | null): boolean {
+  return track !== "glp1" || dateOfBirthStatus(value ?? "") === "adult";
+}
+
+export async function beginAssessment(track: Track, email: string, dateOfBirth?: string) {
+  if (!hasRequiredDob(track, dateOfBirth))
+    throw new Error("Enter a valid date of birth for age 18+.");
   const session = await assessmentSession();
   await session.update({
     track,
     emailDigest: emailDigest(email),
     step: 2,
     expiresAt: Date.now() + MAX_AGE_SECONDS * 1000,
+    // Keep the DOB in the short-lived encrypted assessment session only.
+    dateOfBirth: track === "glp1" ? dateOfBirth : null,
   });
 }
 
@@ -63,7 +73,13 @@ export async function clearAssessment() {
 export async function assessmentProgress(track: Track): Promise<1 | 2 | 3> {
   const session = await assessmentSession();
   const data = session.data;
-  if (data.track !== track || !data.expiresAt || data.expiresAt <= Date.now()) return 1;
+  if (
+    data.track !== track ||
+    !data.expiresAt ||
+    data.expiresAt <= Date.now() ||
+    !hasRequiredDob(track, data.dateOfBirth)
+  )
+    return 1;
   return data.step === 2 || data.step === 3 ? data.step : 1;
 }
 
@@ -74,6 +90,7 @@ export async function finishAssessment(track: Track) {
     data.track !== track ||
     (data.step !== 2 && data.step !== 3) ||
     !data.emailDigest ||
+    !hasRequiredDob(track, data.dateOfBirth) ||
     !data.expiresAt ||
     data.expiresAt <= Date.now()
   ) {
@@ -88,10 +105,12 @@ export async function requireCompletedAssessment(med: MedKey, email: string) {
   if (
     data.step !== 3 ||
     data.track !== MED_INFO[med].track ||
+    !hasRequiredDob(MED_INFO[med].track, data.dateOfBirth) ||
     !data.expiresAt ||
     data.expiresAt <= Date.now() ||
     !sameDigest(data.emailDigest, emailDigest(email))
   ) {
     throw new Error("Complete the assessment before starting checkout.");
   }
+  return data.track === "glp1" ? (data.dateOfBirth ?? undefined) : undefined;
 }

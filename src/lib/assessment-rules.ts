@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { dateOfBirthStatus } from "./date-of-birth";
 import {
   CONTRAINDICATIONS,
   HORMONE_CONTRAINDICATIONS,
@@ -8,21 +9,28 @@ import {
 
 export const assessmentTrackSchema = z.enum(["glp1", ...PROGRAM_TRACKS]);
 
-export const assessmentStep1Schema = z.object({
-  track: assessmentTrackSchema,
-  state: z.string().refine((value) => STATES.includes(value), "Select a valid state."),
-  firstName: z.string().trim().min(1).max(100),
-  lastName: z.string().trim().min(1).max(100),
-  email: z.string().trim().email().max(255),
-  phone: z
-    .string()
-    .refine((value) => value.replace(/\D/g, "").length === 10, "Enter a valid US phone number."),
-  age18: z.literal("yes"),
-  onGlp1: z.enum(["yes", "no"]),
-  emailConsent: z.literal(true),
-  emailMarketingConsent: z.boolean(),
-  smsConsent: z.boolean(),
-});
+export const assessmentStep1Schema = z
+  .object({
+    track: assessmentTrackSchema,
+    state: z.string().refine((value) => STATES.includes(value), "Select a valid state."),
+    firstName: z.string().trim().min(1).max(100),
+    lastName: z.string().trim().min(1).max(100),
+    email: z.string().trim().email().max(255),
+    phone: z
+      .string()
+      .refine((value) => value.replace(/\D/g, "").length === 10, "Enter a valid US phone number."),
+    age18: z.literal("yes"),
+    dateOfBirth: z.string().optional(),
+    onGlp1: z.enum(["yes", "no"]),
+    emailConsent: z.literal(true),
+    emailMarketingConsent: z.boolean(),
+    smsConsent: z.boolean(),
+  })
+  .refine(
+    ({ track, dateOfBirth }) =>
+      track !== "glp1" || dateOfBirthStatus(dateOfBirth ?? "") === "adult",
+    { path: ["dateOfBirth"], message: "Enter a valid date of birth for age 18+." },
+  );
 
 export const assessmentStep2Schema = z.object({
   track: assessmentTrackSchema,
