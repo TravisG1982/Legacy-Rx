@@ -15,9 +15,9 @@ export type Database = {
   public: {
     Tables: {
       beluga_visits: {
-        Row: { master_id: string; environment: "test" | "live"; order_id: string | null; test_reference: string | null; creation_status: "pending" | "created" | "uncertain" | "failed"; created_at: string; beluga_created_at: string | null }
-        Insert: { master_id: string; environment: "test" | "live"; order_id?: string | null; test_reference?: string | null; creation_status?: "pending" | "created" | "uncertain" | "failed"; created_at?: string; beluga_created_at?: string | null }
-        Update: { creation_status?: "pending" | "created" | "uncertain" | "failed"; beluga_created_at?: string | null }
+        Row: { master_id: string; environment: "test" | "live"; order_id: string | null; test_reference: string | null; creation_status: "pending" | "created" | "uncertain" | "failed"; created_at: string; beluga_created_at: string | null; form_link: string | null }
+        Insert: { master_id: string; environment: "test" | "live"; order_id?: string | null; test_reference?: string | null; creation_status?: "pending" | "created" | "uncertain" | "failed"; created_at?: string; beluga_created_at?: string | null; form_link?: string | null }
+        Update: { creation_status?: "pending" | "created" | "uncertain" | "failed"; beluga_created_at?: string | null; form_link?: string | null }
         Relationships: []
       }
       beluga_webhook_events: {

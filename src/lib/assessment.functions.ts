@@ -17,7 +17,7 @@ export const submitAssessmentStep1 = createServerFn({ method: "POST" })
   .validator((data: unknown) => assessmentStep1Schema.parse(data))
   .handler(async ({ data }) => {
     const { beginAssessment } = await import("./assessment.server");
-    await beginAssessment(data.track, data.email);
+    await beginAssessment(data.track, data.email, data.dateOfBirth);
     return { step: 2 as const };
   });
 

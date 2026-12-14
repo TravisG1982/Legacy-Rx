@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { FunnelShell } from "../components/FunnelShell";
+import { BelugaStagingGate, type BelugaStagingAssessmentActions } from "../components/BelugaStagingGate";
 
 import { CONTRAINDICATIONS, HORMONE_CONTRAINDICATIONS, MED_INFO, MEDS, PROGRAM_TRACKS, STATES, isMedKey, medsForTrack, type MedKey, type Plan, type ProgramTrack, type Track } from "../lib/legacyrx-data";
 import { readFunnel, writeFunnel, type FunnelStep } from "../lib/funnel-store";
@@ -16,15 +17,18 @@ import { LiveViewers, SpotsLeft, StickyUrgency } from "@/components/PlanUrgency"
 import { ReviewingResponses } from "@/components/ReviewingResponses";
 import { EMAIL_RE, commitStep1, focusFirstStep1Error, validateStep1Fields, type Step1Errors } from "../lib/qualify-step1";
 import { getAssessmentProgress, invalidateAssessment, submitAssessmentStep1, submitAssessmentStep2 } from "../lib/assessment.functions";
+import { dateOfBirthStatus } from "../lib/date-of-birth";
+import type { BelugaStagingAssessment } from "../lib/beluga-staging.functions";
 
 
 export const Route = createFileRoute("/qualify")({
-  validateSearch: (search: Record<string, unknown>): { step?: FunnelStep; track?: ProgramTrack; med?: MedKey } => {
+  validateSearch: (search: Record<string, unknown>) => {
     const requestedStep = Number(search.step);
-    const out: { step?: FunnelStep; track?: ProgramTrack; med?: MedKey } = {};
+    const out: { step?: FunnelStep; track?: ProgramTrack; med?: MedKey; belugaTest?: true } = {};
     if ((PROGRAM_TRACKS as readonly unknown[]).includes(search.track)) out.track = search.track as ProgramTrack;
     if (isMedKey(search.med)) out.med = search.med;
     if (requestedStep === 2 || requestedStep === 3) out.step = requestedStep as FunnelStep;
+    if (search.belugaTest === true || search.belugaTest === "true") out.belugaTest = true;
     return out;
   },
   head: () => ({
@@ -36,7 +40,7 @@ export const Route = createFileRoute("/qualify")({
       { name: "robots", content: "noindex" },
     ],
   }),
-  component: QualifyPage,
+  component: QualifyRoute,
 });
 
 const TRACK_LABEL: Record<ProgramTrack, string> = { trt: "Testosterone (TRT)", hrt: "Women's HRT", aa: "Anti-aging / longevity", sh: "Sexual health (ED)" };
@@ -61,20 +65,33 @@ const money = (n: number) =>
 
 
 
-function QualifyPage() {
+function QualifyRoute() {
+  const { belugaTest } = Route.useSearch();
+  if (belugaTest) {
+    return <BelugaStagingGate renderAssessment={(actions) => <QualifyPage staging={actions} />} />;
+  }
+  return <QualifyPage />;
+}
+
+function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) {
   const navigate = useNavigate({ from: "/qualify" });
   const search = Route.useSearch();
-  const requestedTrack: Track = search.track ?? "glp1";
+  const requestedTrack: Track = staging ? "glp1" : (search.track ?? "glp1");
   // A program with no orderable products falls back to weight loss.
   const track: Track = medsForTrack(requestedTrack).length ? requestedTrack : "glp1";
   const getProgress = useServerFn(getAssessmentProgress);
   const submitStep1 = useServerFn(submitAssessmentStep1);
   const submitStep2 = useServerFn(submitAssessmentStep2);
   const clearProgress = useServerFn(invalidateAssessment);
-  const [verifiedState, setVerifiedState] = useState<{ track: Track; step: FunnelStep } | null>(null);
+  const [verifiedState, setVerifiedState] = useState<{ track: Track; step: FunnelStep } | null>(
+    staging ? { track: "glp1", step: 1 } : null,
+  );
+  const [stagingStep, setStagingStep] = useState<1 | 2>(1);
+  const stagingContact = useRef<BelugaStagingAssessment["contact"] | null>(null);
   const verifiedStep = verifiedState?.track === track ? verifiedState.step : null;
+  const requiresDob = track === "glp1";
   const [submitting, setSubmitting] = useState(false);
-  const step: FunnelStep = verifiedStep === null ? 1 : Math.min(search.step ?? 1, verifiedStep) as FunnelStep;
+  const step: FunnelStep = staging ? stagingStep : verifiedStep === null ? 1 : Math.min(search.step ?? 1, verifiedStep) as FunnelStep;
   const trackMeds = medsForTrack(track);
   const conditionList = track === "glp1" ? CONTRAINDICATIONS : HORMONE_CONTRAINDICATIONS[track];
   // Hormone programs: recent blood work answer (doctor orders labs if none).
@@ -87,6 +104,7 @@ function QualifyPage() {
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
   const [age18, setAge18] = useState<string | null>(null);
+  const [dateOfBirth, setDateOfBirth] = useState("");
   const [onGlp1, setOnGlp1] = useState<string | null>(null);
   const [emailConsent, setEmailConsent] = useState(false);
   const [emailMarketingConsent, setEmailMarketingConsent] = useState(false);
@@ -109,8 +127,10 @@ function QualifyPage() {
   const [med, setMed] = useState<MedKey>("sema");
   const [plan, setPlan] = useState<Plan["id"]>("3");
   const hydratedRef = useRef(false);
+  const isStaging = Boolean(staging);
 
   useEffect(() => {
+    if (isStaging) return;
     let active = true;
     setVerifiedState(null);
     getProgress({ data: track })
@@ -122,13 +142,14 @@ function QualifyPage() {
         if (active) setVerifiedState({ track, step: 1 });
       });
     return () => { active = false; };
-  }, [track, getProgress]);
+  }, [track, getProgress, isStaging]);
 
   useEffect(() => {
+    if (isStaging) return;
     if (verifiedStep !== null && (search.step ?? 1) > verifiedStep) {
       navigate({ search: (prev) => ({ ...prev, step: verifiedStep === 1 ? undefined : verifiedStep }), replace: true });
     }
-  }, [search.step, verifiedStep, navigate]);
+  }, [search.step, verifiedStep, navigate, isStaging]);
 
 
   const pct = step * 25;
@@ -137,6 +158,7 @@ function QualifyPage() {
   // action must not leave for the home page or the referring page.
   useBlocker({
     shouldBlockFn: ({ action, current, next }) => {
+      if (isStaging) return false;
       if (action !== "BACK" && action !== "GO") return false;
       if (current.pathname !== "/qualify") return false;
       const currentStep = (current.search as { step?: number }).step ?? step;
@@ -152,15 +174,17 @@ function QualifyPage() {
   // same-page sentinel entry that absorbs the first Back gesture.
   const sentinelRef = useRef(false);
   useEffect(() => {
+    if (isStaging) return;
     if (sentinelRef.current) return;
     if (typeof window === "undefined") return;
     if (step !== 1) return;
     sentinelRef.current = true;
     window.history.pushState({ ...(window.history.state ?? {}), funnelSentinel: true }, "", window.location.href);
-  }, [step]);
+  }, [step, isStaging]);
 
 
   useEffect(() => {
+    if (isStaging) return;
     if (hydratedRef.current) return;
     hydratedRef.current = true;
     const saved = readFunnel();
@@ -190,12 +214,12 @@ function QualifyPage() {
     const startMed = MED_INFO[wanted]?.track === track ? wanted : trackMeds[0]!;
     setMed(startMed);
     setPlan(MEDS[startMed].plans.some((p) => p.id === saved.plan) && startMed === saved.med ? saved.plan : defaultPlan(startMed));
-  }, []);
+  }, [isStaging, search.med, track, trackMeds]);
 
   // Record the lead as soon as someone starts typing, even if they never
   // click Continue (those stay marked "unregistered").
   useEffect(() => {
-    if (step !== 1) return;
+    if (isStaging || step !== 1) return;
     const hasAnything =
       firstName.trim() || lastName.trim() || email.trim() || phone.trim() || state || age18 || onGlp1;
     if (!hasAnything) return;
@@ -212,7 +236,7 @@ function QualifyPage() {
       smsTransactionalConsent: smsConsent,
       smsMarketingConsent: smsMarketing,
     });
-  }, [step, firstName, lastName, email, phone, state, age18, onGlp1, emailConsent, emailMarketingConsent, smsConsent, smsMarketing]);
+  }, [step, firstName, lastName, email, phone, state, age18, onGlp1, emailConsent, emailMarketingConsent, smsConsent, smsMarketing, isStaging]);
 
   useEffect(() => {
     if (typeof window !== "undefined") window.scrollTo({ top: 0, left: 0, behavior: "auto" });
@@ -235,8 +259,14 @@ function QualifyPage() {
 
   async function validateStep1() {
     if (submitting || verifiedStep === null) return;
-    // If user explicitly answered "no" to age, disqualify immediately.
-    if (age18 === "no") {
+    const dobStatus = requiresDob ? dateOfBirthStatus(dateOfBirth) : null;
+    if (requiresDob ? dobStatus === "underage" : age18 === "no") {
+      if (staging) {
+        const errors = { dateOfBirth: "You must be 18 or older to continue." };
+        setErrors1(errors);
+        focusFirstStep1Error(errors);
+        return;
+      }
       try { await clearProgress(); } catch { toast.error("Please try again."); return; }
       setVerifiedState({ track, step: 1 });
       saveLeadNow({ age18: "no", stage: "not_eligible" });
@@ -245,7 +275,9 @@ function QualifyPage() {
     }
 
     const values = {
-      state, firstName, lastName, email, phone, age18, onGlp1, emailConsent, emailMarketingConsent, smsConsent, smsMarketing,
+      state, firstName, lastName, email, phone, onGlp1, emailConsent, emailMarketingConsent, smsConsent, smsMarketing,
+      age18: requiresDob ? (dobStatus === "adult" ? "yes" : null) : age18,
+      ...(requiresDob ? { dateOfBirth } : {}),
     };
     const e = validateStep1Fields(values);
     setErrors1(e);
@@ -253,15 +285,21 @@ function QualifyPage() {
       focusFirstStep1Error(e);
       return;
     }
+    const data = {
+      ...values,
+      track,
+      age18: values.age18 as "yes",
+      onGlp1: onGlp1 as "yes" | "no",
+      emailConsent: emailConsent as true,
+    };
+    if (staging) {
+      stagingContact.current = data;
+      setStagingStep(2);
+      return;
+    }
     setSubmitting(true);
     try {
-      await submitStep1({ data: {
-        ...values,
-        track,
-        age18: age18 as "yes",
-        onGlp1: onGlp1 as "yes" | "no",
-        emailConsent: emailConsent as true,
-      } });
+      await submitStep1({ data });
       commitStep1(values);
       setVerifiedState({ track, step: 2 });
       navigate({ search: (prev) => ({ ...prev, step: 2 }) });
@@ -278,6 +316,23 @@ function QualifyPage() {
   }, [navigate]);
 
   async function validateStep2() {
+    if (staging) {
+      if (submitting || !stagingContact.current) return;
+      if (!none || conds.size > 0) {
+        setStep2Error("Use a synthetic case that passes the assessment to create a staging visit.");
+        return;
+      }
+      setSubmitting(true);
+      setStep2Error(null);
+      try {
+        await staging.submit({ contact: stagingContact.current, screening: { track, none, conditions: [...conds] } });
+      } catch (error) {
+        setStep2Error(error instanceof Error ? error.message : "Could not create the staging visit.");
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
     if (submitting || verifiedStep === null || verifiedStep < 2) return;
     if (none) {
       if (track !== "glp1" && track !== "sh" && !labs) {
@@ -345,7 +400,13 @@ function QualifyPage() {
   }
 
   return (
-    <FunnelShell pct={pct} wide={false}>
+    <FunnelShell pct={pct} wide={false} hideTrust={isStaging}>
+      {staging && (
+        <p className="qsub">
+          <button type="button" className="btn btn-ghost" disabled={submitting} onClick={staging.back}>Back to staging visits</button>
+          {" "}Visit {staging.slot} · Beluga staging
+        </p>
+      )}
       <ReviewingResponses open={reviewing} onDone={finishReview} />
       {step === 1 && !gateDone && (
         <form
@@ -354,7 +415,7 @@ function QualifyPage() {
             e.preventDefault();
             const v = gateEmail.trim();
             if (!EMAIL_RE.test(v) || v.length > 255) { setGateError("Enter a valid email address."); return; }
-            writeFunnel({ contact: { email: v } });
+            if (!isStaging) writeFunnel({ contact: { email: v } });
             setEmail(v);
             setGateDone(true);
           }}
@@ -469,12 +530,35 @@ function QualifyPage() {
             {errors1.phone && <div className="field-error">{errors1.phone}</div>}
           </div>
 
-          <p id="qualify-age-question" style={{ fontWeight: 600, margin: "16px 0 6px" }}>Are you 18 or older?</p>
-          <div className="yesno" data-field="age18" role="group" aria-labelledby="qualify-age-question">
-            <button type="button" aria-pressed={age18 === "yes"} className={`opt ${age18 === "yes" ? "selected" : ""}`} onClick={() => { setAge18("yes"); setErrors1((p) => ({ ...p, age18: undefined })); }}>Yes<span className="optcheck" aria-hidden="true">✓</span></button>
-            <button type="button" aria-pressed={age18 === "no"} className={`opt ${age18 === "no" ? "selected" : ""}`} onClick={() => { setAge18("no"); setErrors1((p) => ({ ...p, age18: undefined })); }}>No<span className="optcheck" aria-hidden="true">✓</span></button>
-          </div>
-          {errors1.age18 && <div className="field-error">{errors1.age18}</div>}
+          {requiresDob ? (
+            <div className="field" data-field="dateOfBirth">
+              <label htmlFor="qualify-dob">Date of birth</label>
+              <input
+                id="qualify-dob"
+                type="date"
+                autoComplete="bday"
+                required
+                value={dateOfBirth}
+                onChange={(e) => {
+                  setDateOfBirth(e.target.value);
+                  setErrors1((previous) => ({ ...previous, dateOfBirth: undefined }));
+                }}
+                className={errors1.dateOfBirth ? "invalid" : undefined}
+                aria-invalid={Boolean(errors1.dateOfBirth)}
+                aria-describedby={errors1.dateOfBirth ? "qualify-dob-error" : undefined}
+              />
+              {errors1.dateOfBirth && <div id="qualify-dob-error" className="field-error">{errors1.dateOfBirth}</div>}
+            </div>
+          ) : (
+            <>
+              <p id="qualify-age-question" style={{ fontWeight: 600, margin: "16px 0 6px" }}>Are you 18 or older?</p>
+              <div className="yesno" data-field="age18" role="group" aria-labelledby="qualify-age-question">
+                <button type="button" aria-pressed={age18 === "yes"} className={`opt ${age18 === "yes" ? "selected" : ""}`} onClick={() => { setAge18("yes"); setErrors1((p) => ({ ...p, age18: undefined })); }}>Yes<span className="optcheck" aria-hidden="true">✓</span></button>
+                <button type="button" aria-pressed={age18 === "no"} className={`opt ${age18 === "no" ? "selected" : ""}`} onClick={() => { setAge18("no"); setErrors1((p) => ({ ...p, age18: undefined })); }}>No<span className="optcheck" aria-hidden="true">✓</span></button>
+              </div>
+              {errors1.age18 && <div className="field-error">{errors1.age18}</div>}
+            </>
+          )}
 
           <p id="qualify-medication-question" style={{ fontWeight: 600, margin: "18px 0 6px" }}>{track === "glp1" ? "Are you currently taking a GLP-1 medication?" : track === "sh" ? "Are you currently taking any ED medication?" : "Are you currently taking any hormone medication?"}</p>
           <div className="yesno" data-field="onGlp1" role="group" aria-labelledby="qualify-medication-question">
@@ -560,8 +644,11 @@ function QualifyPage() {
           )}
           {step2Error && <div className="field-error" style={{ marginTop: 10 }}>{step2Error}</div>}
           <div className="funnel-sticky-bar">
-            <button type="button" className="btn btn-ghost" onClick={() => navigate({ search: (prev) => ({ ...prev, step: undefined }) })}>← Back</button>
-            <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={validateStep2} disabled={submitting}>{submitting ? "Saving…" : "Continue"}</button>
+            <button type="button" className="btn btn-ghost" disabled={isStaging && submitting} onClick={() => {
+              if (isStaging) setStagingStep(1);
+              else navigate({ search: (prev) => ({ ...prev, step: undefined }) });
+            }}>← Back</button>
+            <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={validateStep2} disabled={submitting}>{submitting ? "Saving…" : isStaging ? "Create staging visit" : "Continue"}</button>
           </div>
         </div>
       )}

@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { writeFunnel } from "./funnel-store";
 import { trackFunnelEvent } from "./analytics";
 import { saveLeadNow } from "./lead-capture";
+import { dateOfBirthStatus } from "./date-of-birth";
 
 export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -13,6 +14,7 @@ export type Step1Values = {
   email: string;
   phone: string;
   age18: string | null;
+  dateOfBirth?: string;
   onGlp1: string | null;
   emailConsent: boolean;
   emailMarketingConsent: boolean;
@@ -22,7 +24,15 @@ export type Step1Values = {
 
 export type Step1Errors = Partial<
   Record<
-    "state" | "firstName" | "lastName" | "email" | "phone" | "age18" | "onGlp1" | "emailConsent",
+    | "state"
+    | "firstName"
+    | "lastName"
+    | "email"
+    | "phone"
+    | "age18"
+    | "dateOfBirth"
+    | "onGlp1"
+    | "emailConsent",
     string
   >
 >;
@@ -34,6 +44,7 @@ const FIELD_ORDER: (keyof Step1Errors)[] = [
   "email",
   "emailConsent",
   "phone",
+  "dateOfBirth",
   "age18",
   "onGlp1",
 ];
@@ -52,7 +63,11 @@ export function validateStep1Fields(v: Step1Values): Step1Errors {
   const digits = v.phone.replace(/\D/g, "");
   if (!digits) e.phone = "Phone number is required.";
   else if (digits.length !== 10) e.phone = "Enter a valid 10-digit US phone number.";
-  if (!v.age18) e.age18 = "Please answer this question.";
+  if (v.dateOfBirth !== undefined) {
+    const status = dateOfBirthStatus(v.dateOfBirth);
+    if (status === "invalid") e.dateOfBirth = "Enter a valid date of birth.";
+    if (status === "underage") e.dateOfBirth = "You must be 18 or older to continue.";
+  } else if (!v.age18) e.age18 = "Please answer this question.";
   if (!v.onGlp1) e.onGlp1 = "Please answer this question.";
   if (!v.emailConsent)
     e.emailConsent = "Please acknowledge the emails needed for your assessment and order.";
