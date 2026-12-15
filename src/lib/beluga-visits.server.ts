@@ -6,7 +6,11 @@ import {
   buildBelugaIntake,
   type BelugaIntake,
 } from "./beluga-api.server.ts";
-import { reserveBelugaVisit } from "./beluga-webhook.server.ts";
+import {
+  belugaMasterIdForReference,
+  reserveBelugaVisit,
+  type BelugaEnvironment,
+} from "./beluga-webhook.server.ts";
 
 type VisitRow = Database["public"]["Tables"]["beluga_visits"]["Row"];
 type VisitUpdate = Database["public"]["Tables"]["beluga_visits"]["Update"];
@@ -41,12 +45,6 @@ async function transition(visit: Visit, patch: VisitUpdate): Promise<Visit | nul
 
 function result(visit: Visit) {
   return { masterId: visit.master_id, status: visit.creation_status, formLink: visit.form_link };
-}
-
-/** Server-only callers must have already authorized access to this reservation. */
-export async function readBelugaVisit(masterId: string) {
-  const visit = await loadVisit(masterId);
-  return belugaVisitClient(visit.environment).read(masterId);
 }
 
 export async function createOrRecoverBelugaVisit(masterId: string, input: BelugaIntake) {
@@ -106,39 +104,35 @@ async function recoverVisit(visit: Visit) {
   );
 }
 
-type StagingSlot = 1 | 2;
-
-async function findStagingVisit(batch: string, slot: StagingSlot) {
-  if (!/^[A-Za-z0-9_-]{1,60}$/.test(batch)) throw new Error("Invalid staging batch identifier.");
-  const testReference = `staging_runner_${batch}_${slot}`;
+async function findBelugaOrderVisit(orderId: string, environment: BelugaEnvironment) {
   const { data, error } = await supabaseAdmin
     .from("beluga_visits")
     .select(visitFields)
-    .eq("environment", "test")
-    .eq("test_reference", testReference)
+    .eq("master_id", belugaMasterIdForReference(orderId))
+    .eq("order_id", orderId)
+    .eq("environment", environment)
     .maybeSingle();
-  if (error) throw new Error("Beluga staging reservation unavailable.");
+  if (error) throw new Error("Beluga visit reservation unavailable.");
   return data;
 }
 
-export async function getBelugaStagingSlot(batch: string, slot: StagingSlot, refresh = false) {
-  const visit = await findStagingVisit(batch, slot);
-  if (!visit) return null;
-  return refresh ? recoverVisit(visit) : result(visit);
-}
+export async function continueBelugaOrderVisit(
+  orderId: string,
+  environment: BelugaEnvironment,
+  input: () => Promise<BelugaIntake>,
+) {
+  const existing = await findBelugaOrderVisit(orderId, environment);
+  if (existing && existing.creation_status !== "pending") return recoverVisit(existing);
+  const intake = await input();
+  if (existing) return createOrRecoverBelugaVisit(existing.master_id, intake);
 
-export async function reserveBelugaStagingSlot(batch: string, slot: StagingSlot) {
-  const existing = await findStagingVisit(batch, slot);
-  if (existing) return existing.master_id;
+  let masterId: string;
   try {
-    return await reserveBelugaVisit({
-      environment: "test",
-      testReference: `staging_runner_${batch}_${slot}`,
-    });
+    masterId = await reserveBelugaVisit({ environment, orderId });
   } catch (error) {
-    // The unique index resolves a concurrent reservation or a lost insert reply.
-    const winner = await findStagingVisit(batch, slot);
-    if (winner) return winner.master_id;
-    throw error;
+    const persisted = await findBelugaOrderVisit(orderId, environment);
+    if (!persisted) throw error;
+    masterId = persisted.master_id;
   }
+  return createOrRecoverBelugaVisit(masterId, intake);
 }

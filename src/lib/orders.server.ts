@@ -9,5 +9,7 @@ export async function sweepAbandonedOrders() {
     .from("orders")
     .update({ status: "abandoned" })
     .eq("status", "pending_payment")
+    .neq("environment", "stripe_test")
+    .neq("environment", "stripe_live")
     .lt("created_at", cutoff);
 }

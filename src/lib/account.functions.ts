@@ -22,6 +22,7 @@ export const getMyAccount = createServerFn({ method: "GET" })
       .select(orderColumns)
       .eq("user_id", userId)
       .ilike("email", emailPattern(email))
+      .neq("environment", "stripe_test")
       .neq("status", "pending_payment")
       .order("created_at", { ascending: false })
       .limit(50);

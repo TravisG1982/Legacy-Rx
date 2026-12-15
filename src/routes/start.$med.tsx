@@ -2,10 +2,12 @@ import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useRef, useState } from "react";
 import { FunnelShell } from "../components/FunnelShell";
+import { supabase } from "@/integrations/supabase/client";
+import { getCheckoutAccessMode, getCheckoutMode } from "../lib/checkout.functions";
 import { createFuseCheckout } from "../lib/fuse-checkout.functions";
 import { readFunnel } from "../lib/funnel-store";
 import { leadSessionId } from "../lib/lead-capture";
-import { MEDS, hasFuseProgram, isMedKey } from "../lib/legacyrx-data";
+import { MEDS, hasFuseProgram, isMedKey, type MedKey } from "../lib/legacyrx-data";
 
 export const Route = createFileRoute("/start/$med")({
   head: () => ({
@@ -26,6 +28,8 @@ function StartVisitPage() {
   const { med } = Route.useParams();
   const navigate = useNavigate();
   const start = useServerFn(createFuseCheckout);
+  const checkoutMode = useServerFn(getCheckoutMode);
+  const checkoutAccess = useServerFn(getCheckoutAccessMode);
   const [embedUrl, setEmbedUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const started = useRef(false);
@@ -33,40 +37,53 @@ function StartVisitPage() {
   useEffect(() => {
     if (started.current) return;
     started.current = true;
-    if (!isMedKey(med) || !hasFuseProgram(med)) {
+    if (!isMedKey(med)) {
       setError("This treatment isn't available online yet.");
       return;
     }
-    const c = readFunnel().contact ?? {};
-    if (!c.email) {
+    const funnel = readFunnel();
+    const { contact } = funnel;
+    if (!contact?.email) {
       setError("Complete the assessment first so we can connect your order to your account.");
       return;
     }
-    const qs = new URLSearchParams(window.location.search);
-    const utm: Record<string, string> = {};
-    for (const k of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "gclid", "fbclid"]) {
-      const v = qs.get(k) ?? sessionStorage.getItem(k);
-      if (v) utm[k] = v;
+    const email = contact.email;
+    async function openCheckout(medication: MedKey) {
+      const plan = MEDS[medication].plans.find((option) => option.id === funnel.plan)?.id ?? MEDS[medication].plans[0]!.id;
+      const { mode, available } = await checkoutMode({ data: { med: medication, plan } });
+      let sandbox = false;
+      if (mode === "test") {
+        const { data } = await supabase.auth.getSession();
+        sandbox = Boolean(data.session) && await checkoutAccess().catch(() => null) === "test";
+      }
+      if (sandbox && !available) {
+        setError("Checkout is unavailable for this treatment option. Please select a different plan.");
+        return;
+      }
+      if (available && (mode === "live" || sandbox)) {
+        await navigate({ to: "/checkout/$med", params: { med: medication }, replace: true });
+        return;
+      }
+      if (!hasFuseProgram(medication)) {
+        setError("This treatment isn't available online yet.");
+        return;
+      }
+      const qs = new URLSearchParams(window.location.search);
+      const utm: Record<string, string> = {};
+      for (const k of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "gclid", "fbclid"]) {
+        const v = qs.get(k) ?? sessionStorage.getItem(k);
+        if (v) utm[k] = v;
+      }
+      const { embedUrl } = await start({
+        data: { ...contact, med: medication, email, leadSessionId: leadSessionId() ?? undefined, utm },
+      });
+      setEmbedUrl(embedUrl);
+      window.location.assign(embedUrl);
     }
-    start({
-      data: {
-        med,
-        leadSessionId: leadSessionId() ?? undefined,
-        email: c.email,
-        firstName: c.firstName,
-        lastName: c.lastName,
-        phone: c.phone,
-        state: c.state,
-        utm,
-      },
-    })
-      .then((r) => {
-        setEmbedUrl(r.embedUrl);
-        // FuseHealth blocks being shown inside other sites, so send the visitor straight to its secure form.
-        window.location.assign(r.embedUrl);
-      })
-      .catch(() => setError("We couldn't open the secure form. Please refresh the page or try again in a minute."));
-  }, [med, start]);
+    void openCheckout(med).catch(() => {
+      setError("We couldn't open checkout. Please refresh the page or try again in a minute.");
+    });
+  }, [med, start, checkoutMode, checkoutAccess, navigate]);
 
   useEffect(() => {
     if (!embedUrl) return;

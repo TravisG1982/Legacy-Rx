@@ -14,6 +14,12 @@ export type Database = {
   }
   public: {
     Tables: {
+      stripe_order_checkout: {
+        Row: { order_id: string; result_url: string; checkout_key: string; stripe_account_id: string; amount_cents: number; payment_mode: "test" | "live"; payment_status: "pending" | "expired" | "paid" | "refunded"; refund_requested_at: string | null; refund_id: string | null; refund_status: "pending" | "succeeded" | "failed" | null }
+        Insert: { order_id: string; result_url: string; checkout_key: string; stripe_account_id: string; amount_cents: number; payment_mode: "test" | "live" }
+        Update: { payment_status?: "pending" | "expired" | "paid" | "refunded"; refund_requested_at?: string | null; refund_id?: string | null; refund_status?: "pending" | "succeeded" | "failed" | null }
+        Relationships: [{ foreignKeyName: "stripe_order_checkout_order_id_fkey"; columns: ["order_id"]; isOneToOne: true; referencedRelation: "orders"; referencedColumns: ["id"] }]
+      }
       beluga_visits: {
         Row: { master_id: string; environment: "test" | "live"; order_id: string | null; test_reference: string | null; creation_status: "pending" | "created" | "uncertain" | "failed"; created_at: string; beluga_created_at: string | null; form_link: string | null }
         Insert: { master_id: string; environment: "test" | "live"; order_id?: string | null; test_reference?: string | null; creation_status?: "pending" | "created" | "uncertain" | "failed"; created_at?: string; beluga_created_at?: string | null; form_link?: string | null }
@@ -523,6 +529,11 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      reserve_stripe_order_checkout: { Args: { p_user_id: string | null; p_email: string; p_mode: "test" | "live"; p_account_id: string; p_checkout_key: string; p_med: string; p_plan: string; p_product_name: string; p_amount_cents: number; p_result_url: string }; Returns: string }
+      apply_stripe_order_checkout_event: { Args: { p_event_id: string; p_event_type: string; p_mode: "test" | "live"; p_account_id: string; p_order_id: string; p_session_id: string; p_payment_intent_id: string | null; p_amount_cents: number; p_currency: string }; Returns: string }
+      bind_stripe_order_session: { Args: { p_order_id: string; p_account_id: string; p_session_id: string }; Returns: undefined }
+      claim_stripe_order_refund: { Args: { p_order_id: string; p_account_id: string; p_mode: "test" | "live" }; Returns: undefined }
+      save_stripe_order_refund: { Args: { p_order_id: string; p_account_id: string; p_mode: "test" | "live"; p_payment_intent_id: string; p_amount_cents: number; p_currency: string; p_refund_id: string; p_refund_status: string }; Returns: undefined }
       receive_beluga_webhook: { Args: { p_environment: string; p_payload: Json; p_fingerprint: string }; Returns: string }
       delete_admin_coupon: { Args: { p_actor_id: string; p_coupon_id: string }; Returns: undefined }
       delete_admin_funnel_leads: { Args: { p_actor_id: string; p_lead_ids: string[] }; Returns: number }

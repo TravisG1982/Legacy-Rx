@@ -4,7 +4,7 @@ import Stripe from "stripe";
 const rpc = vi.hoisted(() => vi.fn());
 vi.mock("@/integrations/supabase/client.server", () => ({ supabaseAdmin: { rpc } }));
 
-import { Route } from "./stripe-test";
+import { Route } from "./stripe";
 
 const handler = (Route.options.server!.handlers as { POST: (a: { request: Request }) => Promise<Response> }).POST;
 const SECRET = "whsec_synthetic_test_secret";
@@ -93,11 +93,11 @@ describe("Stripe test webhook", () => {
     expect(rpc.mock.calls[3]![1]).toMatchObject({ p_target_status: "authorized" });
   });
 
-  it("is unavailable unless test payments are enabled with a test key", async () => {
+  it("requires test credentials and keeps accepting deliveries after test checkout creation is disabled", async () => {
     process.env["STRIPE_TEST_SECRET_KEY"] = "sk_live_synthetic";
     expect((await handler({ request: req(body(), signed(body())) })).status).toBe(404);
     process.env["STRIPE_TEST_SECRET_KEY"] = "sk_test_synthetic";
     process.env["STRIPE_TEST_PAYMENTS_ENABLED"] = "false";
-    expect((await handler({ request: req(body(), signed(body())) })).status).toBe(404);
+    expect((await handler({ request: req(body(), signed(body())) })).status).toBe(200);
   });
 });

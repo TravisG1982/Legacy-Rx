@@ -92,7 +92,10 @@ export function focusFirstStep1Error(e: Step1Errors) {
 }
 
 /** Persists the step-1 answers, records the lead and fires the Meta/GA event. */
-export function commitStep1(v: Step1Values, formName = "qualify_step1_free_consultation") {
+export function commitStep1(
+  v: Step1Values,
+  { formName = "qualify_step1_free_consultation", captureLead = true } = {},
+) {
   writeFunnel({
     contact: {
       firstName: v.firstName.trim(),
@@ -120,7 +123,7 @@ export function commitStep1(v: Step1Values, formName = "qualify_step1_free_consu
     has_marketing_sms_consent: v.smsMarketing,
     on_glp1: v.onGlp1,
   });
-  saveLeadNow({
+  if (captureLead) saveLeadNow({
     firstName: v.firstName.trim(),
     lastName: v.lastName.trim(),
     email: v.email.trim(),
