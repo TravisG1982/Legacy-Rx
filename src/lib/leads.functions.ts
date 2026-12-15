@@ -156,6 +156,7 @@ export const listFunnelLeads = createServerFn({ method: "POST" })
     .from("orders")
     .select("order_number, email, session_id, total, created_at")
     .eq("status", "paid")
+    .neq("environment", "stripe_test")
     .order("created_at", { ascending: false })
     .limit(5000);
   if (ordersError) {

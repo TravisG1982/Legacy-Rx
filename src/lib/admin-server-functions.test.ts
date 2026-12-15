@@ -29,7 +29,7 @@ vi.mock("@/integrations/supabase/client.server", () => ({
       if (table === "admin_roles") return { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: fixture.role, error: null }) }) }) };
       if (table === "admin_audit_log") return { insert: async (row: typeof fixture.audit[number]) => { fixture.audit.push(row); return { error: null }; } };
       if (table === "funnel_leads") return { select: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }) };
-      if (table === "orders") return { select: () => ({ eq: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }) }) };
+      if (table === "orders") return { select: () => ({ eq: () => ({ neq: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }) }) }) };
       throw new Error(`Unexpected table ${table}`);
     },
     rpc: async (name: string, args: { p_actor_id: string; p_lead_ids?: string[] }) => {

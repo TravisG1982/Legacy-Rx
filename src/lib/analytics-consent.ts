@@ -58,6 +58,7 @@ export function isTrackingExcludedPage(pathname: string): boolean {
     isProtectedPage(pathname) ||
     ["/qualify", "/contact-us", "/thank-you", "/not-eligible"].includes(pathname) ||
     pathname.startsWith("/start/") ||
+    pathname.startsWith("/checkout/") ||
     pathname.startsWith("/pay-test/")
   );
 }

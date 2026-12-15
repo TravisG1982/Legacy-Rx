@@ -1,12 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Database } from "../integrations/supabase/types";
-import { buildBelugaIntake, type BelugaIntake } from "./beluga-api.server";
-import {
-  createOrRecoverBelugaVisit,
-  getBelugaStagingSlot,
-  readBelugaVisit,
-  reserveBelugaStagingSlot,
-} from "./beluga-visits.server";
+import { belugaVisitClient, buildBelugaIntake, type BelugaIntake } from "./beluga-api.server";
+import { createOrRecoverBelugaVisit, continueBelugaOrderVisit } from "./beluga-visits.server";
 
 type Row = Database["public"]["Tables"]["beluga_visits"]["Row"];
 const { rows, refuseResultWrite, fetchMock } = vi.hoisted(() => ({
@@ -46,8 +41,8 @@ vi.mock("../integrations/supabase/client.server.ts", () => ({
         async insert(
           value: Pick<Row, "master_id" | "environment" | "order_id" | "test_reference">,
         ) {
-          if ([...rows.values()].some((row) => row.test_reference === value.test_reference)) {
-            return { error: new Error("duplicate staging slot") };
+          if (rows.has(value.master_id)) {
+            return { error: new Error("duplicate masterId") };
           }
           rows.set(value.master_id, {
             ...value,
@@ -180,7 +175,7 @@ describe("Beluga outbound workflow", () => {
       status: "created",
       formLink: null,
     });
-    await expect(readBelugaVisit(id)).resolves.toEqual({
+    await expect(belugaVisitClient("test").read(id)).resolves.toEqual({
       status: 200,
       masterId: id,
       visitStatus: "active",
@@ -248,38 +243,26 @@ describe("Beluga outbound workflow", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("reuses each of the two staging slots even on concurrent reservations", async () => {
-    const [first, same, second] = await Promise.all([
-      reserveBelugaStagingSlot("synthetic_batch", 1),
-      reserveBelugaStagingSlot("synthetic_batch", 1),
-      reserveBelugaStagingSlot("synthetic_batch", 2),
+  it("creates one visit per order under concurrent submissions and can reopen its saved link", async () => {
+    const order = "c00743ce-9398-4ff7-9aea-6634228923c4";
+    const masterId = `legacyrx_${order}`;
+    fetchMock.mockImplementation(async (_, init) =>
+      init?.method === "POST" ? created(masterId) : missing(),
+    );
+    const outcomes = await Promise.all([
+      continueBelugaOrderVisit(order, "test", async () => input),
+      continueBelugaOrderVisit(order, "test", async () => input),
     ]);
-    expect(first).toBe(same);
-    expect(first).not.toBe(second);
-    expect(await reserveBelugaStagingSlot("synthetic_batch", 2)).toBe(second);
-  });
+    expect(outcomes.map((result) => result.masterId)).toEqual([masterId, masterId]);
+    expect([...rows.values()].filter((row) => row.order_id === order)).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
 
-  it("checks an existing staging slot without sending another creation request", async () => {
-    const first = await reserveBelugaStagingSlot("web_test_batch", 1);
-    await expect(getBelugaStagingSlot("web_test_batch", 1, true)).resolves.toMatchObject({
-      status: "pending",
-    });
-    await expect(getBelugaStagingSlot("web_test_batch", 2, true)).resolves.toBeNull();
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    rows.get(first)!.creation_status = "uncertain";
-    fetchMock.mockResolvedValueOnce(
-      Response.json({ status: 200, masterId: first, visitStatus: "active" }),
-    );
-    await expect(getBelugaStagingSlot("web_test_batch", 1, true)).resolves.toEqual({
-      masterId: first,
+    const getIntake = vi.fn().mockRejectedValue(new Error("expired assessment"));
+    await expect(continueBelugaOrderVisit(order, "test", getIntake)).resolves.toEqual({
+      masterId,
       status: "created",
-      formLink: null,
+      formLink: link,
     });
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
-      `https://api-staging.belugahealth.com/visit/externalFetch/${first}`,
-      expect.any(Object),
-    );
-    expect(fetchMock.mock.calls[0]?.[1]?.method).toBeUndefined();
+    expect(getIntake).not.toHaveBeenCalled();
   });
 });

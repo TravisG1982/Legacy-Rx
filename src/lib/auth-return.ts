@@ -1,14 +1,25 @@
+import { isMedKey, type MedKey } from "./legacyrx-data";
+
 const KEY = "legacyrx:auth-return";
 const PENDING_KEY = "legacyrx:auth-return-pending";
 const MAX_PENDING_MS = 10 * 60 * 1000;
 
-export type AuthReturnRoute = "/admin" | "/travis" | "/account";
+export type AuthReturnRoute =
+  | "/admin"
+  | "/travis"
+  | "/account"
+  | `/checkout/${MedKey}`
+  | `/checkout/result?order=${string}`;
 
 export function authRedirectUrl(origin: string): string {
   return `${origin}/auth`;
 }
 
 export function allowedAuthReturn(value: string | null): AuthReturnRoute {
+  const med = value?.match(/^\/checkout\/([a-z_]+)$/)?.[1];
+  if (med && isMedKey(med)) return `/checkout/${med}`;
+  const order = value?.match(/^\/checkout\/result\?order=([0-9a-f-]{36})$/i)?.[1];
+  if (order) return `/checkout/result?order=${order}`;
   return value === "/admin" || value === "/travis" ? value : "/account";
 }
 
@@ -20,15 +31,18 @@ export function prepareAuthReturn(search: string, hash: string, storage: Storage
     if (route === "/account") {
       storage.removeItem(KEY);
       storage.removeItem(PENDING_KEY);
-    }
-    else storage.setItem(KEY, route);
+    } else storage.setItem(KEY, route);
     return;
   }
-  const callback = params.has("code") || params.has("error") || params.has("error_description") ||
+  const callback =
+    params.has("code") ||
+    params.has("error") ||
+    params.has("error_description") ||
     new URLSearchParams(hash.replace(/^#/, "")).has("access_token") ||
     new URLSearchParams(hash.replace(/^#/, "")).has("error_description");
   const pendingSince = Number(storage.getItem(PENDING_KEY));
-  const pending = Number.isFinite(pendingSince) && pendingSince > 0 && Date.now() - pendingSince < MAX_PENDING_MS;
+  const pending =
+    Number.isFinite(pendingSince) && pendingSince > 0 && Date.now() - pendingSince < MAX_PENDING_MS;
   if (!callback && !pending) {
     storage.removeItem(KEY);
     storage.removeItem(PENDING_KEY);
