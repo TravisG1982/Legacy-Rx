@@ -1,28 +1,42 @@
 import { describe, expect, it } from "vitest";
-import { authRedirectUrl, consumeAuthReturn, markAuthCallbackPending, prepareAuthReturn } from "./auth-return";
+import {
+  authRedirectUrl,
+  consumeAuthReturn,
+  markAuthCallbackPending,
+  prepareAuthReturn,
+} from "./auth-return";
 
 function storage(): Storage {
   const entries = new Map<string, string>();
   return {
     getItem: (key) => entries.get(key) ?? null,
-    setItem: (key, value) => { entries.set(key, value); },
-    removeItem: (key) => { entries.delete(key); },
+    setItem: (key, value) => {
+      entries.set(key, value);
+    },
+    removeItem: (key) => {
+      entries.delete(key);
+    },
     clear: () => entries.clear(),
     key: (index) => [...entries.keys()][index] ?? null,
-    get length() { return entries.size; },
+    get length() {
+      return entries.size;
+    },
   };
 }
 
 describe("Supabase Auth return route", () => {
-  it.each(["/admin", "/travis"])("returns to %s after a Google OAuth callback and consumes the intent", (route) => {
-    const tab = storage();
-    prepareAuthReturn(`?next=${encodeURIComponent(route)}`, "", tab);
-    markAuthCallbackPending(tab);
-    expect(authRedirectUrl("https://legacyrx.net")).toBe("https://legacyrx.net/auth");
-    prepareAuthReturn("?code=synthetic-oauth-code", "", tab);
-    expect(consumeAuthReturn(tab)).toBe(route);
-    expect(consumeAuthReturn(tab)).toBe("/account");
-  });
+  it.each(["/admin", "/travis"])(
+    "returns to %s after a Google OAuth callback and consumes the intent",
+    (route) => {
+      const tab = storage();
+      prepareAuthReturn(`?next=${encodeURIComponent(route)}`, "", tab);
+      markAuthCallbackPending(tab);
+      expect(authRedirectUrl("https://legacyrx.net")).toBe("https://legacyrx.net/auth");
+      prepareAuthReturn("?code=synthetic-oauth-code", "", tab);
+      expect(consumeAuthReturn(tab)).toBe(route);
+      expect(consumeAuthReturn(tab)).toBe("/account");
+    },
+  );
   it("returns to account for an invalid route or a callback on another device", () => {
     const tab = storage();
     prepareAuthReturn("?next=https://attacker.example", "", tab);
@@ -31,6 +45,14 @@ describe("Supabase Auth return route", () => {
     prepareAuthReturn("?code=synthetic-email-code", "", otherDevice);
     expect(consumeAuthReturn(otherDevice)).toBe("/account");
   });
+  it.each(["/checkout/sema", "/checkout/result?order=08c023a5-852b-4f22-b42e-fa5f19f081ec"])(
+    "returns to the same checkout after authentication at %s",
+    (route) => {
+      const tab = storage();
+      prepareAuthReturn(`?next=${encodeURIComponent(route)}`, "", tab);
+      expect(consumeAuthReturn(tab)).toBe(route);
+    },
+  );
   it("drops an abandoned intent on an ordinary repeat visit to /auth", () => {
     const tab = storage();
     prepareAuthReturn("?next=%2Fadmin", "", tab);

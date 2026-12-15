@@ -1,0 +1,206 @@
+import type Stripe from "stripe";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { MEDS } from "./legacyrx-data";
+import {
+  loadCheckoutForViewer,
+  openStripeOrderCheckout,
+  startStripeOrderCheckout,
+} from "./stripe-order-checkout.server";
+import { refundStripeOrder } from "./stripe-order-refunds.server";
+import { activeStripeCheckout } from "./stripe-checkout-config.server";
+
+const mock = vi.hoisted(() => ({
+  rpc: vi.fn(),
+  from: vi.fn(),
+  create: vi.fn(),
+  retrieve: vi.fn(),
+  refund: vi.fn(),
+  retrieveRefund: vi.fn(),
+  listRefunds: vi.fn(),
+  assessmentKey: vi.fn(),
+}));
+vi.mock("./assessment.server", () => ({ assessmentCheckoutKey: mock.assessmentKey }));
+vi.mock("@/integrations/supabase/client.server", () => ({
+  supabaseAdmin: { rpc: mock.rpc, from: mock.from },
+}));
+
+const orderId = "15b9913e-81f3-4d41-ac84-58b79a9bef30";
+const userId = "6448ea18-6e47-4777-8e1b-a90c1042f927";
+const accountId = "acct_example";
+const origin = "https://example.test";
+const total = MEDS.sema.plans[0]!.total;
+const stripe = {
+  checkout: { sessions: { create: mock.create, retrieve: mock.retrieve } },
+  refunds: { create: mock.refund, list: mock.listRefunds, retrieve: mock.retrieveRefund },
+} as unknown as Stripe;
+const account = { stripe, accountId, origin, mode: "test" as const };
+const session = {
+  id: "cs_test_example",
+  mode: "payment",
+  status: "open",
+  livemode: false,
+  client_reference_id: orderId,
+  metadata: { flow: "legacyrx_order_checkout" },
+  amount_total: Math.round(total * 100),
+  currency: "usd",
+  url: "https://checkout.stripe.com/example",
+};
+const row = {
+  order_id: orderId,
+  checkout_key: "assessment-stable-key",
+  stripe_account_id: accountId,
+  payment_status: "pending" as const,
+  amount_cents: session.amount_total,
+  result_url: origin + "/checkout/result",
+  refund_id: null,
+  refund_status: null,
+  refund_requested_at: null,
+  orders: {
+    order_number: "QA-1",
+    user_id: userId,
+    email: "synthetic@example.test",
+    medication: "sema",
+    plan_id: "1",
+    total,
+    created_at: new Date().toISOString(),
+    stripe_session_id: null,
+    stripe_payment_intent_id: null,
+  },
+};
+const payment = { ...row, ...row.orders };
+
+function usePayment(data: unknown) {
+  const query = {
+    select: () => query,
+    eq: () => query,
+    maybeSingle: async () => ({ data, error: null }),
+  };
+  mock.from.mockReturnValue(query);
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  usePayment(row);
+  mock.rpc.mockResolvedValue({ data: orderId, error: null });
+  mock.create.mockResolvedValue(session);
+  mock.retrieve.mockResolvedValue(session);
+  mock.assessmentKey.mockResolvedValue("assessment-stable-key");
+});
+afterEach(() => vi.unstubAllEnvs());
+
+it("binds a live guest order to the assessment and allows recovery by its verified email", async () => {
+  usePayment({ ...row, orders: { ...row.orders, user_id: null } });
+  const viewer = { id: userId, email: row.orders.email };
+  await expect(loadCheckoutForViewer(orderId, "live", null)).resolves.toMatchObject({
+    order_id: orderId,
+  });
+  mock.assessmentKey.mockRejectedValue(new Error("expired"));
+  await expect(loadCheckoutForViewer(orderId, "live", null)).rejects.toThrow("unavailable");
+  await expect(loadCheckoutForViewer(orderId, "live", viewer)).resolves.toMatchObject({
+    order_id: orderId,
+  });
+  await expect(
+    loadCheckoutForViewer(orderId, "live", { ...viewer, email: "other@example.test" }),
+  ).rejects.toThrow("unavailable");
+  await expect(loadCheckoutForViewer(orderId, "test", viewer)).rejects.toThrow("unavailable");
+});
+
+it("rejects a live key at the test checkout entry even when legacy test credentials are configured", async () => {
+  vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_synthetic");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_live_synthetic");
+  vi.stubEnv("STRIPE_TEST_SECRET_KEY", "sk_test_synthetic");
+  vi.stubEnv("STRIPE_TEST_WEBHOOK_SECRET", "whsec_synthetic");
+  vi.stubEnv("STRIPE_TEST_PAYMENTS_ENABLED", "true");
+  await expect(activeStripeCheckout("test")).rejects.toThrow("Stripe Checkout is unavailable.");
+  expect(mock.rpc).not.toHaveBeenCalled();
+});
+
+it("uses one payment path in both modes with a server price and no patient or medication details in Stripe", async () => {
+  const input = {
+    userId,
+    email: "qa@example.test",
+    med: "sema" as const,
+    plan: "3",
+    resultPath: "/checkout/result",
+  };
+  expect(await startStripeOrderCheckout(account, input)).toBe(session.url);
+  expect(mock.rpc).toHaveBeenCalledWith(
+    "reserve_stripe_order_checkout",
+    expect.objectContaining({
+      p_mode: "test",
+      p_account_id: accountId,
+      p_checkout_key: "assessment-stable-key",
+      p_amount_cents: session.amount_total,
+    }),
+  );
+  const [payload, options] = mock.create.mock.calls[0]!;
+  expect(payload.line_items).toEqual([
+    {
+      quantity: 1,
+      price_data: {
+        currency: "usd",
+        unit_amount: session.amount_total,
+        product_data: { name: "LegacyRX order" },
+      },
+    },
+  ]);
+  expect(payload.payment_intent_data.capture_method).toBe("automatic");
+  expect(JSON.stringify(payload)).not.toMatch(/qa@example|sema/i);
+  expect(options).toEqual({ idempotencyKey: "legacyrx-order-checkout:" + orderId });
+  mock.create.mockResolvedValueOnce({ ...session, livemode: true, id: "cs_live_example" });
+  await startStripeOrderCheckout({ ...account, mode: "live" }, input);
+  expect(mock.rpc).toHaveBeenCalledWith(
+    "reserve_stripe_order_checkout",
+    expect.objectContaining({ p_mode: "live" }),
+  );
+});
+
+it("retries uncertain creates with identical parameters and never replaces a known Checkout Session", async () => {
+  mock.create.mockRejectedValueOnce(new Error("timeout"));
+  await expect(openStripeOrderCheckout(account, payment)).rejects.toThrow("timeout");
+  await openStripeOrderCheckout(account, payment);
+  expect(mock.create.mock.calls[0]).toEqual(mock.create.mock.calls[1]);
+  const bound = { ...payment, stripe_session_id: session.id };
+  expect(await openStripeOrderCheckout(account, bound)).toBe(session.url);
+  mock.retrieve.mockRejectedValueOnce(new Error("timeout"));
+  await expect(openStripeOrderCheckout(account, bound)).rejects.toThrow("timeout");
+  expect(mock.create).toHaveBeenCalledTimes(2);
+  await expect(
+    openStripeOrderCheckout({ ...account, accountId: "acct_foreign" }, bound),
+  ).rejects.toThrow();
+});
+
+it("replays a full refund with the same idempotency key and records its provider outcome", async () => {
+  const data = {
+    ...row,
+    payment_status: "paid",
+    refund_requested_at: new Date().toISOString(),
+    orders: { ...row.orders, stripe_payment_intent_id: "pi_captured" },
+  };
+  usePayment(data);
+  const refund = {
+    id: "re_example",
+    amount: session.amount_total,
+    currency: "usd",
+    status: "succeeded",
+    payment_intent: "pi_captured",
+    metadata: { order_id: orderId, flow: "legacyrx_order_checkout" },
+  };
+  mock.refund.mockRejectedValueOnce(new Error("timeout")).mockResolvedValueOnce(refund);
+  await expect(refundStripeOrder(account, payment)).rejects.toThrow("timeout");
+  await refundStripeOrder(account, payment);
+  expect(mock.refund.mock.calls[0]).toEqual(mock.refund.mock.calls[1]);
+  expect(mock.rpc).toHaveBeenLastCalledWith(
+    "save_stripe_order_refund",
+    expect.objectContaining({
+      p_order_id: orderId,
+      p_refund_id: "re_example",
+      p_refund_status: "succeeded",
+    }),
+  );
+  usePayment({ ...data, refund_requested_at: "2020-01-01T00:00:00Z" });
+  mock.listRefunds.mockReturnValue([refund]);
+  await refundStripeOrder(account, payment);
+  expect(mock.listRefunds).toHaveBeenCalledExactlyOnceWith({ payment_intent: "pi_captured" });
+  expect(mock.refund).toHaveBeenCalledTimes(2);
+});

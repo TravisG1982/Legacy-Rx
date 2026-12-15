@@ -1,35 +1,8 @@
-// src/lib/stripe-test.server.ts — LegacyRX test-mode Stripe payments.
-// Server-only. Separate from FuseHealth and from the removed legacy Stripe code.
-// Refuses to run unless explicitly enabled AND configured with a Stripe *test* key.
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import Stripe from "stripe";
-
-export class StripeTestUnavailableError extends Error {}
+// Compatibility for Stripe test orders created before order-backed checkout.
+import { createHash, timingSafeEqual } from "node:crypto";
+import type Stripe from "stripe";
 
 const OPAQUE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-export function stripeTestEnabled(): boolean {
-  const key = process.env["STRIPE_TEST_SECRET_KEY"];
-  return process.env["STRIPE_TEST_PAYMENTS_ENABLED"] === "true" && !!key && key.startsWith("sk_test_");
-}
-
-export function requireStripeTest(): Stripe {
-  if (!stripeTestEnabled()) throw new StripeTestUnavailableError("Test payments are not available.");
-  return new Stripe(process.env["STRIPE_TEST_SECRET_KEY"]!);
-}
-
-/**
- * PROVISIONAL: when to authorize and capture is still to be agreed with Beluga.
- * Default is immediate capture; set STRIPE_TEST_CAPTURE_METHOD=manual to exercise authorize-only.
- */
-export function captureMethod(): "automatic" | "manual" {
-  return process.env["STRIPE_TEST_CAPTURE_METHOD"] === "manual" ? "manual" : "automatic";
-}
-
-export function newAccessToken() {
-  const token = randomBytes(32).toString("hex");
-  return { token, hash: hashToken(token) };
-}
 
 export function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");

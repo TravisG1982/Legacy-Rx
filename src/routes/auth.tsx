@@ -33,7 +33,7 @@ function AuthPage() {
   const finishSignIn = useCallback(() => {
     if (redirected.current) return;
     redirected.current = true;
-    void navigate({ to: consumeAuthReturn(window.sessionStorage) });
+    void navigate({ href: consumeAuthReturn(window.sessionStorage) });
   }, [navigate]);
 
   useEffect(() => {

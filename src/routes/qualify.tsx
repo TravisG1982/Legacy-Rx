@@ -2,9 +2,10 @@ import { createFileRoute, Link, useBlocker, useNavigate } from "@tanstack/react-
 import { useServerFn } from "@tanstack/react-start";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { z } from "zod";
+import { supabase } from "@/integrations/supabase/client";
 
 import { FunnelShell } from "../components/FunnelShell";
-import { BelugaStagingGate, type BelugaStagingAssessmentActions } from "../components/BelugaStagingGate";
 
 import { CONTRAINDICATIONS, HORMONE_CONTRAINDICATIONS, MED_INFO, MEDS, PROGRAM_TRACKS, STATES, isMedKey, medsForTrack, type MedKey, type Plan, type ProgramTrack, type Track } from "../lib/legacyrx-data";
 import { readFunnel, writeFunnel, type FunnelStep } from "../lib/funnel-store";
@@ -18,17 +19,18 @@ import { ReviewingResponses } from "@/components/ReviewingResponses";
 import { EMAIL_RE, commitStep1, focusFirstStep1Error, validateStep1Fields, type Step1Errors } from "../lib/qualify-step1";
 import { getAssessmentProgress, invalidateAssessment, submitAssessmentStep1, submitAssessmentStep2 } from "../lib/assessment.functions";
 import { dateOfBirthStatus } from "../lib/date-of-birth";
-import type { BelugaStagingAssessment } from "../lib/beluga-staging.functions";
+import { getCheckoutAccessMode } from "../lib/checkout.functions";
 
 
 export const Route = createFileRoute("/qualify")({
   validateSearch: (search: Record<string, unknown>) => {
     const requestedStep = Number(search.step);
-    const out: { step?: FunnelStep; track?: ProgramTrack; med?: MedKey; belugaTest?: true } = {};
+    const out: { step?: FunnelStep; track?: ProgramTrack; med?: MedKey; order?: string } = {};
     if ((PROGRAM_TRACKS as readonly unknown[]).includes(search.track)) out.track = search.track as ProgramTrack;
     if (isMedKey(search.med)) out.med = search.med;
     if (requestedStep === 2 || requestedStep === 3) out.step = requestedStep as FunnelStep;
-    if (search.belugaTest === true || search.belugaTest === "true") out.belugaTest = true;
+    const order = z.string().uuid().safeParse(search.order);
+    if (order.success) out.order = order.data;
     return out;
   },
   head: () => ({
@@ -40,7 +42,7 @@ export const Route = createFileRoute("/qualify")({
       { name: "robots", content: "noindex" },
     ],
   }),
-  component: QualifyRoute,
+  component: QualifyPage,
 });
 
 const TRACK_LABEL: Record<ProgramTrack, string> = { trt: "Testosterone (TRT)", hrt: "Women's HRT", aa: "Anti-aging / longevity", sh: "Sexual health (ED)" };
@@ -65,33 +67,23 @@ const money = (n: number) =>
 
 
 
-function QualifyRoute() {
-  const { belugaTest } = Route.useSearch();
-  if (belugaTest) {
-    return <BelugaStagingGate renderAssessment={(actions) => <QualifyPage staging={actions} />} />;
-  }
-  return <QualifyPage />;
-}
-
-function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) {
+function QualifyPage() {
   const navigate = useNavigate({ from: "/qualify" });
   const search = Route.useSearch();
-  const requestedTrack: Track = staging ? "glp1" : (search.track ?? "glp1");
+  const requestedTrack: Track = search.order ? "glp1" : (search.track ?? "glp1");
   // A program with no orderable products falls back to weight loss.
   const track: Track = medsForTrack(requestedTrack).length ? requestedTrack : "glp1";
   const getProgress = useServerFn(getAssessmentProgress);
   const submitStep1 = useServerFn(submitAssessmentStep1);
   const submitStep2 = useServerFn(submitAssessmentStep2);
   const clearProgress = useServerFn(invalidateAssessment);
-  const [verifiedState, setVerifiedState] = useState<{ track: Track; step: FunnelStep } | null>(
-    staging ? { track: "glp1", step: 1 } : null,
-  );
-  const [stagingStep, setStagingStep] = useState<1 | 2>(1);
-  const stagingContact = useRef<BelugaStagingAssessment["contact"] | null>(null);
+  const checkoutAccess = useServerFn(getCheckoutAccessMode);
+  const [verifiedState, setVerifiedState] = useState<{ track: Track; step: FunnelStep } | null>(null);
+  const [sandboxAccount, setSandboxAccount] = useState<boolean | null>(null);
   const verifiedStep = verifiedState?.track === track ? verifiedState.step : null;
   const requiresDob = track === "glp1";
   const [submitting, setSubmitting] = useState(false);
-  const step: FunnelStep = staging ? stagingStep : verifiedStep === null ? 1 : Math.min(search.step ?? 1, verifiedStep) as FunnelStep;
+  const step: FunnelStep = verifiedStep === null ? 1 : Math.min(search.step ?? 1, verifiedStep) as FunnelStep;
   const trackMeds = medsForTrack(track);
   const conditionList = track === "glp1" ? CONTRAINDICATIONS : HORMONE_CONTRAINDICATIONS[track];
   // Hormone programs: recent blood work answer (doctor orders labs if none).
@@ -127,10 +119,19 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
   const [med, setMed] = useState<MedKey>("sema");
   const [plan, setPlan] = useState<Plan["id"]>("3");
   const hydratedRef = useRef(false);
-  const isStaging = Boolean(staging);
 
   useEffect(() => {
-    if (isStaging) return;
+    let active = true;
+    void supabase.auth.getSession()
+      .then(({ data }) => data.session ? checkoutAccess() : null)
+      .catch(() => null)
+      .then((mode) => { if (active) setSandboxAccount(mode === "test"); });
+    return () => { active = false; };
+  }, [checkoutAccess]);
+
+  const captureLead = sandboxAccount === false && !search.order;
+
+  useEffect(() => {
     let active = true;
     setVerifiedState(null);
     getProgress({ data: track })
@@ -142,14 +143,13 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
         if (active) setVerifiedState({ track, step: 1 });
       });
     return () => { active = false; };
-  }, [track, getProgress, isStaging]);
+  }, [track, getProgress]);
 
   useEffect(() => {
-    if (isStaging) return;
     if (verifiedStep !== null && (search.step ?? 1) > verifiedStep) {
       navigate({ search: (prev) => ({ ...prev, step: verifiedStep === 1 ? undefined : verifiedStep }), replace: true });
     }
-  }, [search.step, verifiedStep, navigate, isStaging]);
+  }, [search.step, verifiedStep, navigate]);
 
 
   const pct = step * 25;
@@ -158,7 +158,6 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
   // action must not leave for the home page or the referring page.
   useBlocker({
     shouldBlockFn: ({ action, current, next }) => {
-      if (isStaging) return false;
       if (action !== "BACK" && action !== "GO") return false;
       if (current.pathname !== "/qualify") return false;
       const currentStep = (current.search as { step?: number }).step ?? step;
@@ -174,17 +173,15 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
   // same-page sentinel entry that absorbs the first Back gesture.
   const sentinelRef = useRef(false);
   useEffect(() => {
-    if (isStaging) return;
     if (sentinelRef.current) return;
     if (typeof window === "undefined") return;
     if (step !== 1) return;
     sentinelRef.current = true;
     window.history.pushState({ ...(window.history.state ?? {}), funnelSentinel: true }, "", window.location.href);
-  }, [step, isStaging]);
+  }, [step]);
 
 
   useEffect(() => {
-    if (isStaging) return;
     if (hydratedRef.current) return;
     hydratedRef.current = true;
     const saved = readFunnel();
@@ -214,12 +211,12 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
     const startMed = MED_INFO[wanted]?.track === track ? wanted : trackMeds[0]!;
     setMed(startMed);
     setPlan(MEDS[startMed].plans.some((p) => p.id === saved.plan) && startMed === saved.med ? saved.plan : defaultPlan(startMed));
-  }, [isStaging, search.med, track, trackMeds]);
+  }, [search.med, track, trackMeds]);
 
   // Record the lead as soon as someone starts typing, even if they never
   // click Continue (those stay marked "unregistered").
   useEffect(() => {
-    if (isStaging || step !== 1) return;
+    if (!captureLead || step !== 1) return;
     const hasAnything =
       firstName.trim() || lastName.trim() || email.trim() || phone.trim() || state || age18 || onGlp1;
     if (!hasAnything) return;
@@ -236,7 +233,7 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
       smsTransactionalConsent: smsConsent,
       smsMarketingConsent: smsMarketing,
     });
-  }, [step, firstName, lastName, email, phone, state, age18, onGlp1, emailConsent, emailMarketingConsent, smsConsent, smsMarketing, isStaging]);
+  }, [step, firstName, lastName, email, phone, state, age18, onGlp1, emailConsent, emailMarketingConsent, smsConsent, smsMarketing, captureLead]);
 
   useEffect(() => {
     if (typeof window !== "undefined") window.scrollTo({ top: 0, left: 0, behavior: "auto" });
@@ -261,15 +258,9 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
     if (submitting || verifiedStep === null) return;
     const dobStatus = requiresDob ? dateOfBirthStatus(dateOfBirth) : null;
     if (requiresDob ? dobStatus === "underage" : age18 === "no") {
-      if (staging) {
-        const errors = { dateOfBirth: "You must be 18 or older to continue." };
-        setErrors1(errors);
-        focusFirstStep1Error(errors);
-        return;
-      }
       try { await clearProgress(); } catch { toast.error("Please try again."); return; }
       setVerifiedState({ track, step: 1 });
-      saveLeadNow({ age18: "no", stage: "not_eligible" });
+      if (captureLead) saveLeadNow({ age18: "no", stage: "not_eligible" });
       navigate({ to: "/not-eligible" });
       return;
     }
@@ -292,15 +283,10 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
       onGlp1: onGlp1 as "yes" | "no",
       emailConsent: emailConsent as true,
     };
-    if (staging) {
-      stagingContact.current = data;
-      setStagingStep(2);
-      return;
-    }
     setSubmitting(true);
     try {
       await submitStep1({ data });
-      commitStep1(values);
+      commitStep1(values, { captureLead });
       setVerifiedState({ track, step: 2 });
       navigate({ search: (prev) => ({ ...prev, step: 2 }) });
     } catch {
@@ -312,27 +298,14 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
 
   const finishReview = useCallback(() => {
     setReviewing(false);
-    navigate({ search: (prev) => ({ ...prev, step: 3 }) });
-  }, [navigate]);
-
-  async function validateStep2() {
-    if (staging) {
-      if (submitting || !stagingContact.current) return;
-      if (!none || conds.size > 0) {
-        setStep2Error("Use a synthetic case that passes the assessment to create a staging visit.");
-        return;
-      }
-      setSubmitting(true);
-      setStep2Error(null);
-      try {
-        await staging.submit({ contact: stagingContact.current, screening: { track, none, conditions: [...conds] } });
-      } catch (error) {
-        setStep2Error(error instanceof Error ? error.message : "Could not create the staging visit.");
-      } finally {
-        setSubmitting(false);
-      }
+    if (search.order) {
+      void navigate({ to: "/checkout/result", search: { order: search.order } });
       return;
     }
+    navigate({ search: (prev) => ({ ...prev, step: 3 }) });
+  }, [navigate, search.order]);
+
+  async function validateStep2() {
     if (submitting || verifiedStep === null || verifiedStep < 2) return;
     if (none) {
       if (track !== "glp1" && track !== "sh" && !labs) {
@@ -350,7 +323,7 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
       try {
         await submitStep2({ data: { track, none: true, conditions: [...conds], labs: labs === "yes" || labs === "no" ? labs : null } });
         writeFunnel({ answers: { none: true, conditions: [], intake }, latestStep: 3 });
-        saveLeadNow({ stage: "plan_selection" });
+        if (captureLead) saveLeadNow({ stage: "plan_selection" });
         setVerifiedState({ track, step: 3 });
         setReviewing(true);
       } catch {
@@ -364,7 +337,7 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
     if (conds.size > 0) {
       try { await clearProgress(); } catch { setStep2Error("Please try again."); return; }
       setVerifiedState({ track, step: 1 });
-      saveLeadNow({ stage: "not_eligible" });
+      if (captureLead) saveLeadNow({ stage: "not_eligible" });
       navigate({ to: "/not-eligible" });
       return;
     }
@@ -389,9 +362,8 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
       currency: "USD",
     });
 
-    saveLeadNow({ stage: "added_to_cart" });
-    // Internal checkout: stay on-site instead of opening an external checkout tab.
-    navigate({ to: "/start/$med", params: { med } });
+    if (captureLead) saveLeadNow({ stage: "added_to_cart" });
+    void navigate({ to: "/start/$med", params: { med } });
   }
 
 
@@ -400,13 +372,7 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
   }
 
   return (
-    <FunnelShell pct={pct} wide={false} hideTrust={isStaging}>
-      {staging && (
-        <p className="qsub">
-          <button type="button" className="btn btn-ghost" disabled={submitting} onClick={staging.back}>Back to staging visits</button>
-          {" "}Visit {staging.slot} · Beluga staging
-        </p>
-      )}
+    <FunnelShell pct={pct} wide={false}>
       <ReviewingResponses open={reviewing} onDone={finishReview} />
       {step === 1 && !gateDone && (
         <form
@@ -415,7 +381,7 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
             e.preventDefault();
             const v = gateEmail.trim();
             if (!EMAIL_RE.test(v) || v.length > 255) { setGateError("Enter a valid email address."); return; }
-            if (!isStaging) writeFunnel({ contact: { email: v } });
+            writeFunnel({ contact: { email: v } });
             setEmail(v);
             setGateDone(true);
           }}
@@ -644,11 +610,8 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
           )}
           {step2Error && <div className="field-error" style={{ marginTop: 10 }}>{step2Error}</div>}
           <div className="funnel-sticky-bar">
-            <button type="button" className="btn btn-ghost" disabled={isStaging && submitting} onClick={() => {
-              if (isStaging) setStagingStep(1);
-              else navigate({ search: (prev) => ({ ...prev, step: undefined }) });
-            }}>← Back</button>
-            <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={validateStep2} disabled={submitting}>{submitting ? "Saving…" : isStaging ? "Create staging visit" : "Continue"}</button>
+            <button type="button" className="btn btn-ghost" disabled={submitting} onClick={() => navigate({ search: (prev) => ({ ...prev, step: undefined }) })}>← Back</button>
+            <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={validateStep2} disabled={submitting}>{submitting ? "Saving…" : "Continue"}</button>
           </div>
         </div>
       )}
@@ -744,7 +707,7 @@ function QualifyPage({ staging }: { staging?: BelugaStagingAssessmentActions }) 
           <p className="ssl">🔒 Secure checkout • No hidden fees</p>
           <div className="funnel-sticky-bar funnel-sticky-bar--stack">
             <StickyUrgency />
-            <button type="button" className="btn btn-primary" style={{ width: "100%" }} onClick={toCheckout}>Continue →</button>
+            <button type="button" className="btn btn-primary" style={{ width: "100%" }} disabled={submitting || sandboxAccount === null} onClick={toCheckout}>Continue →</button>
           </div>
 
 

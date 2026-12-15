@@ -12,6 +12,7 @@ export async function loadVerifiedOrderStatus(userId: string, orderNumber: strin
     .eq("order_number", orderNumber)
     .eq("user_id", userId)
     .ilike("email", emailPattern(email))
+    .neq("environment", "stripe_test")
     .neq("status", "pending_payment")
     .maybeSingle();
   if (error) throw new Error("Could not load this order right now.");

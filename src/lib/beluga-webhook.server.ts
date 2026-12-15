@@ -51,6 +51,10 @@ function configuration(): { environment: BelugaEnvironment; secret: string } | n
   return { environment: mode.data, secret };
 }
 
+export function belugaWebhookEnvironment(): BelugaEnvironment | null {
+  return configuration()?.environment ?? null;
+}
+
 async function readBody(request: Request): Promise<string | Response> {
   const declared = request.headers.get("content-length");
   if (declared && Number(declared) > MAX_BELUGA_BODY_BYTES) {
@@ -140,8 +144,11 @@ export async function receiveBelugaWebhook(request: Request): Promise<Response> 
   }
 }
 
-// Internal bookkeeping only: no public registration endpoint and no Beluga API
-// call. Reserve BEFORE createInitialIntake; a callback may precede its response.
+export function belugaMasterIdForReference(reference: string) {
+  return `legacyrx_${reference}`;
+}
+
+// Reserve before createInitialIntake: a callback may precede the API response.
 export async function reserveBelugaVisit(input: {
   environment: BelugaEnvironment;
   orderId?: string;
@@ -161,7 +168,7 @@ export async function reserveBelugaVisit(input: {
     .refine((v) => (v.environment === "live" ? !!v.orderId : !!(v.orderId || v.testReference)))
     .safeParse(input);
   if (!parsed.success) throw new Error("Invalid Beluga visit reservation.");
-  const masterId = `legacyrx_${randomUUID()}`;
+  const masterId = belugaMasterIdForReference(parsed.data.orderId ?? randomUUID());
   try {
     const { error } = await supabaseAdmin.from("beluga_visits").insert({
       master_id: masterId,
