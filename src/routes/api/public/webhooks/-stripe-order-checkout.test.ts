@@ -12,8 +12,8 @@ vi.mock("@/lib/stripe-checkout-config.server", async (original) => {
   const actual = await original<typeof import("@/lib/stripe-checkout-config.server")>();
   return {
     ...actual,
-    stripeWebhookConnection(legacy: boolean) {
-      const conn = actual.stripeWebhookConnection(legacy);
+    stripeWebhookConnection() {
+      const conn = actual.stripeWebhookConnection();
       if (!conn) return null;
       conn.stripe.refunds.retrieve = getRefund;
       return { ...conn, accountId: account };
@@ -50,11 +50,10 @@ function event(mode = "test", session: Record<string, unknown> = {}) {
   };
 }
 
-function post(input: object, secret: string, legacy = false, tamper = false) {
+function post(input: object, secret: string, tamper = false) {
   const payload = JSON.stringify(input);
   const signature = sdk.webhooks.generateTestHeaderString({ payload, secret });
-  const path = legacy ? "/api/public/webhooks/stripe-test" : "/api/public/webhooks/stripe";
-  const request = new Request("https://example.test" + path, {
+  const request = new Request("https://example.test/api/public/webhooks/stripe", {
     method: "POST",
     body: tamper ? payload + " " : payload,
     headers: { "stripe-signature": signature },
@@ -65,16 +64,18 @@ function post(input: object, secret: string, legacy = false, tamper = false) {
 beforeEach(() => {
   vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_synthetic");
   vi.stubEnv("STRIPE_WEBHOOK_SECRET", liveSecret);
-  vi.stubEnv("STRIPE_TEST_SECRET_KEY", "sk_test_synthetic");
-  vi.stubEnv("STRIPE_TEST_WEBHOOK_SECRET", sandboxSecret);
   rpc.mockReset().mockResolvedValue({ data: "applied", error: null });
   getRefund.mockReset();
   account.mockReset().mockResolvedValue("acct_example");
 });
 afterEach(() => vi.unstubAllEnvs());
 
-it("keeps the existing test destination working while the canonical destination uses the live key", async () => {
-  expect((await post(event(), sandboxSecret, true)).status).toBe(200);
+it("handles both modes on the same endpoint using the configured Stripe credentials", async () => {
+  vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_synthetic");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", sandboxSecret);
+  expect((await post(event(), sandboxSecret)).status).toBe(200);
+  vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_synthetic");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", liveSecret);
   expect((await post(event("live"), liveSecret)).status).toBe(200);
   expect(rpc).toHaveBeenNthCalledWith(
     1,
@@ -95,8 +96,15 @@ it("keeps the existing test destination working while the canonical destination 
 it("does not change orders on a bad signature, foreign mode or unpaid checkout", async () => {
   expect((await post(event("live"), sandboxSecret)).status).toBe(400);
   expect((await post(event(), liveSecret)).status).toBe(400);
-  expect((await post(event("live"), liveSecret, false, true)).status).toBe(400);
+  expect((await post(event("live"), liveSecret, true)).status).toBe(400);
   expect((await post(event("live", { payment_status: "unpaid" }), liveSecret)).status).toBe(200);
+  expect(rpc).not.toHaveBeenCalled();
+});
+
+it("ignores checkout events unrelated to order-backed payments", async () => {
+  const response = await post(event("live", { metadata: { order_id: order } }), liveSecret);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ received: true, ignored: true });
   expect(rpc).not.toHaveBeenCalled();
 });
 
@@ -106,6 +114,8 @@ it("returns a retryable error if the verified update was not stored", async () =
 });
 
 it("reads the current refund rather than applying a stale webhook snapshot", async () => {
+  vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_synthetic");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", sandboxSecret);
   const refund = {
     id: "re_example",
     amount: 19900,
@@ -126,7 +136,6 @@ it("reads the current refund rather than applying a stale webhook snapshot", asy
           data: { object: { ...refund, status: "pending" } },
         },
         sandboxSecret,
-        true,
       )
     ).status,
   ).toBe(200);

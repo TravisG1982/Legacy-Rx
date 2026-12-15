@@ -12,13 +12,9 @@ export const getRouter = () => {
     defaultPreloadStaleTime: 0,
     rewrite: {
       input: ({ url }) => {
-        // Existing receipts and Stripe's configured Sandbox destination use these URLs.
+        // Keep links to historical payment receipts working.
         if (url.pathname.startsWith("/pay-test/")) {
           url.pathname = "/checkout/" + url.pathname.slice("/pay-test/".length);
-          return url;
-        }
-        if (url.pathname === "/api/public/webhooks/stripe-test") {
-          url.pathname = "/api/public/webhooks/stripe";
           return url;
         }
       },

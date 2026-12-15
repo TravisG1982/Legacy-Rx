@@ -9,7 +9,9 @@ type Connection = {
 };
 const connections: Partial<Record<StripeMode, Connection>> = {};
 
-function stripeConnection(key: string | undefined, webhookSecret: string | undefined) {
+export function stripeWebhookConnection() {
+  const key = process.env["STRIPE_SECRET_KEY"];
+  const webhookSecret = process.env["STRIPE_WEBHOOK_SECRET"];
   const mode: StripeMode | null = key?.startsWith("sk_test_")
     ? "test"
     : key?.startsWith("sk_live_")
@@ -39,39 +41,12 @@ function stripeConnection(key: string | undefined, webhookSecret: string | undef
   };
 }
 
-function configuredStripe() {
-  return stripeConnection(process.env["STRIPE_SECRET_KEY"], process.env["STRIPE_WEBHOOK_SECRET"]);
-}
-
-function legacyTestStripe() {
-  const connection = stripeConnection(
-    process.env["STRIPE_TEST_SECRET_KEY"],
-    process.env["STRIPE_TEST_WEBHOOK_SECRET"],
-  );
-  return connection?.mode === "test" ? connection : null;
-}
-
-export function stripeWebhookConnection(legacyTestEndpoint: boolean) {
-  const connection = configuredStripe();
-  if (!legacyTestEndpoint) return connection;
-  // Keep accepting sandbox deliveries at the original destination during cutover.
-  return legacyTestStripe() ?? (connection?.mode === "test" ? connection : null);
-}
-
-function checkoutConnection() {
-  return process.env["STRIPE_SECRET_KEY"]
-    ? configuredStripe()
-    : process.env["STRIPE_TEST_PAYMENTS_ENABLED"] === "true"
-      ? legacyTestStripe()
-      : null;
-}
-
 export function stripeCheckoutMode() {
-  return checkoutConnection()?.mode ?? null;
+  return stripeWebhookConnection()?.mode ?? null;
 }
 
 export async function activeStripeCheckout(expectedMode: StripeMode) {
-  const connection = checkoutConnection();
+  const connection = stripeWebhookConnection();
   if (!connection || connection.mode !== expectedMode) {
     throw new Error("Stripe Checkout is unavailable.");
   }
@@ -80,13 +55,12 @@ export async function activeStripeCheckout(expectedMode: StripeMode) {
     mode: connection.mode,
     accountId,
     stripe: connection.stripe,
-    origin: stripeCheckoutReturnOrigin(connection.mode, Boolean(process.env["STRIPE_SECRET_KEY"])),
+    origin: stripeCheckoutReturnOrigin(connection.mode),
   };
 }
 
-function stripeCheckoutReturnOrigin(mode: StripeMode, hasNewConfig: boolean): string {
-  const configured =
-    process.env[hasNewConfig ? "STRIPE_RETURN_ORIGIN" : "STRIPE_TEST_RETURN_ORIGIN"];
+function stripeCheckoutReturnOrigin(mode: StripeMode): string {
+  const configured = process.env["STRIPE_RETURN_ORIGIN"];
   if (!configured) throw new Error("Payment return URL is not configured.");
   let url: URL;
   try {
