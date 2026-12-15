@@ -2,11 +2,15 @@ import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { stripeWebhookConnection, verifyStripeEvent } from "./stripe-checkout-config.server";
 import { CHECKOUT_FLOW, isOrderSession } from "./stripe-order-checkout.server";
 import { saveStripeOrderRefund } from "./stripe-order-refunds.server";
-import { effectOf, isOpaqueId } from "./stripe-test.server";
+
+const OPAQUE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function isOpaqueId(value: unknown): value is string {
+  return typeof value === "string" && OPAQUE_ID.test(value);
+}
 
 export async function receiveStripeWebhook(request: Request) {
-  const legacyTestEndpoint = new URL(request.url).pathname === "/api/public/webhooks/stripe-test";
-  const connection = stripeWebhookConnection(legacyTestEndpoint);
+  const connection = stripeWebhookConnection();
   if (!connection) return new Response("Not found", { status: 404 });
   const { stripe, webhookSecret, mode } = connection;
   const event = await verifyStripeEvent(request, stripe, webhookSecret);
@@ -17,25 +21,10 @@ export async function receiveStripeWebhook(request: Request) {
   }
 
   const object = event.data.object;
-  const isOrderEvent = "metadata" in object && object.metadata?.["flow"] === CHECKOUT_FLOW;
+  if (!("metadata" in object) || object.metadata?.["flow"] !== CHECKOUT_FLOW) {
+    return Response.json({ received: true, ignored: true });
+  }
   try {
-    if (!isOrderEvent) {
-      const effect = legacyTestEndpoint ? effectOf(event) : null;
-      if (!effect) return Response.json({ received: true, ignored: true });
-      const { data, error } = await supabaseAdmin.rpc("apply_payment_test_event", {
-        p_event_id: event.id,
-        p_event_type: event.type,
-        p_order_id: effect.orderId,
-        p_session_id: effect.sessionId,
-        p_payment_intent_id: effect.paymentIntentId,
-        p_target_status: effect.target,
-        p_amount_cents: effect.amountCents,
-        p_currency: effect.currency,
-      });
-      if (error) throw new Error("Could not update the legacy test payment.");
-      return Response.json({ received: true, result: data });
-    }
-
     if (event.type === "checkout.session.completed" || event.type === "checkout.session.expired") {
       const session = event.data.object;
       if (event.type === "checkout.session.completed" && session.payment_status !== "paid") {

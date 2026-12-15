@@ -105,12 +105,9 @@ it("binds a live guest order to the assessment and allows recovery by its verifi
   await expect(loadCheckoutForViewer(orderId, "test", viewer)).rejects.toThrow("unavailable");
 });
 
-it("rejects a live key at the test checkout entry even when legacy test credentials are configured", async () => {
+it("rejects a live key at the test checkout entry", async () => {
   vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_synthetic");
   vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_live_synthetic");
-  vi.stubEnv("STRIPE_TEST_SECRET_KEY", "sk_test_synthetic");
-  vi.stubEnv("STRIPE_TEST_WEBHOOK_SECRET", "whsec_synthetic");
-  vi.stubEnv("STRIPE_TEST_PAYMENTS_ENABLED", "true");
   await expect(activeStripeCheckout("test")).rejects.toThrow("Stripe Checkout is unavailable.");
   expect(mock.rpc).not.toHaveBeenCalled();
 });
