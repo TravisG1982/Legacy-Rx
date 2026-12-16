@@ -52,9 +52,9 @@ export function AccountPage() {
   return (
     <AccountFrame
       email={data?.email}
+      hasAdminRole={data?.hasAdminRole}
       notice={err}
       onSignOut={() => void signOut()}
-      orderNumbers={data?.orders.map((order) => order.order_number)}
     >
       {!data && !err && <AccountOrdersLoading />}
       {data && data.orders.length === 0 && <p className="lx-muted">No orders yet.</p>}

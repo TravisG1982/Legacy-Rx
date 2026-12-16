@@ -52,10 +52,11 @@ const CSS = `
 .lander2-root .btn-o{background:transparent;border:2px solid var(--gold);color:var(--goldd)}
 .lander2-root .topbar{background:var(--navy);color:#fff;text-align:center;padding:10px 20px;font-size:13px;font-weight:500}
 .lander2-root .topbar span{color:var(--gold);font-weight:700}
-.lander2-root .topbar .offer{display:flex;align-items:center;justify-content:center;gap:8px;font-weight:700;margin-bottom:3px}
+.lander2-root .topbar .offer{display:grid;align-items:center;font-weight:700;margin-bottom:3px}
+.lander2-root .topbar .offer>div{grid-area:1/1}
 .lander2-root .cdn{color:var(--gold);font-variant-numeric:tabular-nums lining-nums;font-weight:800;letter-spacing:.5px}
-.lander2-root .smob .cdrow{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:var(--goldd);margin-bottom:2px}
-.lander2-root .smob .cdn{color:var(--goldd)}
+.lander2-root :is(.smob,.sdesk) .cdrow{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:var(--goldd);margin-bottom:2px}
+.lander2-root :is(.smob,.sdesk) .cdn{color:var(--goldd)}
 .lander2-root .nav{display:flex;justify-content:center;align-items:center;padding:18px 30px;background:#fff;border-bottom:1px solid var(--line)}
 .lander2-root .logo{font-family:var(--l1-display);font-size:27px;font-weight:700;color:var(--navy)}
 .lander2-root .logo .rx{color:var(--gold)}
@@ -377,6 +378,11 @@ function Lander2Page() {
   // countdown that restarts on every page load.
   const offer = useOfferDeadline();
   const timer = offer.ready && !offer.expired ? offer.label : null;
+  const stickyCountdown = (
+    <div className={timer ? "cdrow" : "cdrow invisible"} aria-hidden={!timer}>
+      ⏱ Price held for <span className="cdn">{timer ?? "00:00"}</span>
+    </div>
+  );
 
   return (
     <div className="lander2-root">
@@ -389,12 +395,12 @@ function Lander2Page() {
         onClick={() => ctaClick("topbar")}
       >
         <div className="offer">
-          {timer ? (
-            <>⏱ Your price is held for <span className="cdn">{timer}</span></>
-          ) : (
-            <>⏱ Your price is held while you complete your visit</>
-
-          )}
+          <div className={timer ? "invisible" : undefined} aria-hidden={Boolean(timer)}>
+            ⏱ Your price is held while you complete your visit
+          </div>
+          <div className={timer ? undefined : "invisible"} aria-hidden={!timer}>
+            ⏱ Your price is held for <span className="cdn">{timer ?? "00:00"}</span>
+          </div>
         </div>
         Others charge $299-$1,000+/mo for GLP-1s. <span>LegacyRX starts at {semaText}/mo.</span> All doses included.
       </Link>
@@ -670,7 +676,7 @@ function Lander2Page() {
       <div className="smob">
         <Link to={CTA_TARGET} className="in" style={{ textDecoration: "none", color: "inherit", cursor: "pointer" }} onClick={() => ctaClick("sticky_mobile")}>
           <div className="pr">
-            {timer && <div className="cdrow">⏱ Price held for <span className="cdn">{timer}</span></div>}
+            {stickyCountdown}
             From <strong>{semaText}</strong>/mo - all doses included
           </div>
           <span className="btn btn-gold" style={{ minHeight: 46, padding: "12px 20px" }}>Check if I qualify →</span>
@@ -679,7 +685,7 @@ function Lander2Page() {
 
       <div className="sdesk">
         <div className="pr">
-          {timer && <div style={{ fontSize: 12, fontWeight: 700, color: "var(--goldd)" }}>⏱ Price held for {timer}</div>}
+          {stickyCountdown}
           From <strong>{semaText}</strong>/mo
         </div>
         <Link to={CTA_TARGET} className="btn btn-gold" style={{ minHeight: 46, padding: "12px 20px" }} onClick={() => ctaClick("sticky_desktop")}>

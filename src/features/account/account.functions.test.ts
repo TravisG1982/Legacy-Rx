@@ -5,6 +5,9 @@ const mocks = vi.hoisted(() => ({
   tables: [] as string[],
   columns: "",
   rows: [] as Record<string, unknown>[],
+  adminRole: null as "owner" | "staff" | null,
+  adminRoleError: false,
+  adminRoleFilter: vi.fn(),
   signedIn: true,
   verifiedAccountEmail: vi.fn(),
   loadStripeOrderPayment: vi.fn(),
@@ -35,7 +38,9 @@ vi.mock("./account-access.server", () => ({
 vi.mock("@/features/checkout/stripe-order-checkout.server", () => ({
   loadStripeOrderPayment: mocks.loadStripeOrderPayment,
 }));
-vi.mock("@/features/checkout/stripe-checkout-config.server", () => ({ activeStripeCheckout: mocks.stripeAccount }));
+vi.mock("@/features/checkout/stripe-checkout-config.server", () => ({
+  activeStripeCheckout: mocks.stripeAccount,
+}));
 vi.mock("@/integrations/supabase/client.server", () => {
   const q: Record<string, unknown> = {};
   for (const m of ["eq", "ilike", "neq", "order"]) q[m] = () => q;
@@ -48,6 +53,21 @@ vi.mock("@/integrations/supabase/client.server", () => {
     supabaseAdmin: {
       from: (t: string) => {
         mocks.tables.push(t);
+        if (t === "admin_roles") {
+          return {
+            select: () => ({
+              eq: (column: string, value: string) => {
+                mocks.adminRoleFilter(column, value);
+                return {
+                  maybeSingle: async () => ({
+                    data: mocks.adminRole ? { role: mocks.adminRole } : null,
+                    error: mocks.adminRoleError ? new Error("Role lookup failed") : null,
+                  }),
+                };
+              },
+            }),
+          };
+        }
         return q;
       },
     },
@@ -81,10 +101,23 @@ function callReceipt() {
   );
 }
 
+function callAccount() {
+  return runWithStartContext(
+    {
+      contextAfterGlobalMiddlewares: { userId: "user-1" },
+      request: new Request("http://localhost"),
+    } as never,
+    () =>
+      fns.getMyAccount_createServerFn_handler({ data: undefined, context: { userId: "user-1" } }),
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.tables.length = 0;
   mocks.signedIn = true;
+  mocks.adminRole = null;
+  mocks.adminRoleError = false;
   mocks.verifiedAccountEmail.mockResolvedValue("verified@example.com");
   mocks.loadStripeOrderPayment.mockResolvedValue(payment);
   mocks.stripeAccount.mockResolvedValue({
@@ -114,16 +147,10 @@ beforeEach(() => {
 
 describe("account data (synthetic)", () => {
   it("returns only the verified email's orders and no subscription or billing data", async () => {
-    const out = await runWithStartContext(
-      {
-        contextAfterGlobalMiddlewares: { userId: "user-1" },
-        request: new Request("http://localhost"),
-      } as never,
-      () =>
-        fns.getMyAccount_createServerFn_handler({ data: undefined, context: { userId: "user-1" } }),
-    );
+    const out = await callAccount();
     expect(out.result).toEqual({
       email: "verified@example.com",
+      hasAdminRole: false,
       orders: [
         {
           order_number: "LRX-1",
@@ -142,21 +169,28 @@ describe("account data (synthetic)", () => {
         },
       ],
     });
-    expect(mocks.tables).toEqual(["order_overviews"]);
+    expect(mocks.tables).toEqual(["order_overviews", "admin_roles"]);
     expect(mocks.columns).toContain("consultation_completed");
     expect(mocks.columns).not.toMatch(/fuzerx|stripe|payload|master_id/);
   });
 
+  it.each(["owner", "staff"] as const)("returns the current %s role as a boolean", async (role) => {
+    mocks.adminRole = role;
+    expect((await callAccount()).result.hasAdminRole).toBe(true);
+    expect(mocks.adminRoleFilter).toHaveBeenCalledWith("user_id", "user-1");
+  });
+
+  it("keeps orders available and hides the admin link if the role lookup fails", async () => {
+    mocks.adminRole = "owner";
+    mocks.adminRoleError = true;
+    const { result } = await callAccount();
+    expect(result.orders).toHaveLength(2);
+    expect(result.hasAdminRole).toBe(false);
+  });
+
   it("shows a cancellation request without taking away the payment receipt", async () => {
     mocks.rows[0] = { ...mocks.rows[0], cancellation_requested: true };
-    const out = await runWithStartContext(
-      {
-        contextAfterGlobalMiddlewares: { userId: "user-1" },
-        request: new Request("http://localhost"),
-      } as never,
-      () =>
-        fns.getMyAccount_createServerFn_handler({ data: undefined, context: { userId: "user-1" } }),
-    );
+    const out = await callAccount();
     expect(out.result.orders[0]).toMatchObject({
       payment_status: "paid",
       cancellation_requested: true,
@@ -177,17 +211,7 @@ describe("account data (synthetic)", () => {
         refund_status: refundStatus,
         refund_failed: true,
       };
-      const out = await runWithStartContext(
-        {
-          contextAfterGlobalMiddlewares: { userId: "user-1" },
-          request: new Request("http://localhost"),
-        } as never,
-        () =>
-          fns.getMyAccount_createServerFn_handler({
-            data: undefined,
-            context: { userId: "user-1" },
-          }),
-      );
+      const out = await callAccount();
       expect(out.result.orders[0]).toMatchObject({
         refund_failed: true,
         receiptOrderId: orderId,

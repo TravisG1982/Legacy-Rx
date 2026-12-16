@@ -7,9 +7,19 @@ import { AdminOrderSummary } from "./AdminOrderSummary";
 import { AdminSandboxRefund } from "./AdminSandboxRefund";
 import { ClinicalProgress, PaymentProgress } from "@/features/orders/OrderProgress";
 import { belugaCreationErrorLabel } from "@/integrations/beluga/beluga-visit-diagnostics";
-import { defaultAdminOrderFilter, listAdminOrders, type AdminOrderFilter } from "./admin-orders.functions";
-import { ADMIN_ORDER_FILTERS, orderMoney, orderStatusLabel } from "@/features/orders/order-progress";
+import { hasAdminPermission } from "../admin-policy";
+import {
+  defaultAdminOrderFilter,
+  listAdminOrders,
+  type AdminOrderFilter,
+} from "./admin-orders.functions";
+import {
+  ADMIN_ORDER_FILTERS,
+  orderMoney,
+  orderStatusLabel,
+} from "@/features/orders/order-progress";
 
+const adminRoute = getRouteApi("/admin");
 const route = getRouteApi("/admin/orders");
 
 const orderDate = new Intl.DateTimeFormat("en-US", {
@@ -53,7 +63,7 @@ function VisitIssue({ issue }: { issue: NonNullable<OrderPage["orders"][number][
 
 export function OrdersPage() {
   const initial = route.useLoaderData();
-  const { admin } = route.useRouteContext();
+  const admin = adminRoute.useLoaderData();
   if (!initial) return <p>Order access is not assigned to this account.</p>;
   return (
     <>
@@ -61,8 +71,8 @@ export function OrdersPage() {
       <AdminOrderSummary initial={initial.summary} initialPeriod={initial.period} />
       <OrdersTable
         initial={initial.orders}
-        canExport={!!admin.permissions?.export_orders}
-        canManageNotes={!!admin.permissions?.manage_order_notes}
+        canExport={hasAdminPermission(admin, "export_orders")}
+        canManageNotes={hasAdminPermission(admin, "manage_order_notes")}
       />
     </>
   );
@@ -159,8 +169,8 @@ function OrdersTable({
             ))}
           </select>
         </label>
-        <button type="submit" className="btn btn-primary" disabled={busy}>
-          Search
+        <button type="submit" className="btn btn-primary min-w-32" disabled={busy}>
+          {busy ? "Updating…" : "Search"}
         </button>
       </form>
       {filter.status === "paid_intake_unconfirmed" && (
@@ -174,7 +184,7 @@ function OrdersTable({
         </p>
       )}
       {busy && (
-        <p role="status" className="mb-3 text-sm">
+        <p role="status" className="sr-only">
           Loading orders…
         </p>
       )}

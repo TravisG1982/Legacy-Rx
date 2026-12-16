@@ -105,16 +105,19 @@ function StartVisitPage() {
       <p className="qsub" style={{ marginBottom: 16 }}>
         {name}: answer a few health questions and complete payment securely. A licensed provider usually reviews within 1 day. Not everyone qualifies.
       </p>
-      {error ? (
-        <p className="qsub" role="alert">{error} <Link to="/qualify">Start assessment</Link>.</p>
-      ) : embedUrl ? (
-        <p className="qsub" style={{ textAlign: "center" }}>
-          Taking you to the secure form… <a href={embedUrl}>Tap here if nothing happens</a>.
-        </p>
-
-      ) : (
-        <FunnelLoading label="Opening your secure form" />
-      )}
+      <div className="min-h-28">
+        {error ? (
+          <p className="qsub" role="alert">
+            {error} <Link to="/qualify">Start assessment</Link>.
+          </p>
+        ) : embedUrl ? (
+          <p className="qsub text-center">
+            Taking you to the secure form… <a href={embedUrl}>Tap here if nothing happens</a>.
+          </p>
+        ) : (
+          <FunnelLoading label="Opening your secure form" />
+        )}
+      </div>
     </FunnelShell>
   );
 }

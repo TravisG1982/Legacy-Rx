@@ -9,6 +9,22 @@ export type AdminPermission =
 export type AdminRole = "owner" | "staff";
 export type PermissionFlags = Record<AdminPermission, boolean>;
 
+type AdminAssignment = { role: AdminRole; permissions: PermissionFlags };
+
+export type AdminStatus =
+  | { state: "signed_out" }
+  | { state: "forbidden" }
+  | ({ state: "mfa_required"; hasVerifiedAuthenticator: boolean } & AdminAssignment)
+  | ({ state: "ready" } & AdminAssignment);
+
+export function hasAdminPermission(
+  admin: AdminStatus | undefined,
+  permission: AdminPermission | "manage_staff",
+): boolean {
+  if (admin?.state !== "ready") return false;
+  return permission === "manage_staff" ? admin.role === "owner" : admin.permissions[permission];
+}
+
 export function effectivePermissions(role: AdminRole, flags: PermissionFlags): PermissionFlags {
   return role === "owner"
     ? {

@@ -1,23 +1,30 @@
 import { useRouter, useRouterState } from "@tanstack/react-router";
 import { useState } from "react";
+import { Input } from "@/components/ui/input";
 import { supabase } from "@/integrations/supabase/client";
-import type { AdminStatus } from "@/features/admin/admin-access.server";
-import { isAdminSectionPath } from "@/features/admin/admin-navigation";
+import { AdminAccessFrame } from "./AdminAccessFrame";
+import { isAdminSectionPath } from "./admin-navigation";
+import type { AdminStatus } from "./admin-policy";
 
-export function AdminGate({ status }: { status: AdminStatus }) {
+export function AdminGate({
+  status,
+  signingOut,
+  signOutError,
+  onSignOut,
+}: {
+  status: Exclude<AdminStatus, { state: "ready" }>;
+  signingOut: boolean;
+  signOutError: string | null;
+  onSignOut: () => void;
+}) {
   const router = useRouter();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const authReturn = isAdminSectionPath(pathname) ? pathname : "/admin";
-  const [factorId, setFactorId] = useState<string | null>(null);
-  const [qr, setQr] = useState<string | null>(null);
+  const [enrollment, setEnrollment] = useState<{ factorId: string; qrCode: string }>();
   const [code, setCode] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  async function signOut() {
-    await supabase.auth.signOut();
-    await router.invalidate();
-  }
+  const controlsDisabled = busy || signingOut;
 
   async function enroll() {
     setBusy(true);
@@ -27,18 +34,36 @@ export function AdminGate({ status }: { status: AdminStatus }) {
       // Remove incomplete setup attempts before creating a fresh factor.
       const { data: factors, error: factorsError } = await supabase.auth.mfa.listFactors();
       if (factorsError) throw factorsError;
+      if (factors.totp.length > 0) {
+        await router.invalidate();
+        return;
+      }
       for (const factor of factors.all.filter(
         (item) => item.factor_type === "totp" && item.status === "unverified",
       )) {
         const { error: removeError } = await supabase.auth.mfa.unenroll({ factorId: factor.id });
         if (removeError) throw removeError;
       }
-      const { data, error } = await supabase.auth.mfa.enroll({ factorType: "totp" });
+      const { data, error } = await supabase.auth.mfa.enroll({
+        factorType: "totp",
+        friendlyName: "LegacyRX Admin",
+      });
+      if (error?.code === "mfa_factor_name_conflict") {
+        const { data: currentFactors, error: listError } = await supabase.auth.mfa.listFactors();
+        if (listError) throw listError;
+        if (currentFactors.totp.length > 0) {
+          await router.invalidate();
+        } else {
+          setMessage(
+            "Authenticator setup has already started. Close any other setup tab and try again.",
+          );
+        }
+        return;
+      }
       if (error) throw error;
-      setFactorId(data.id);
-      setQr(data.totp.qr_code);
-    } catch (error) {
-      setMessage((error as Error).message);
+      setEnrollment({ factorId: data.id, qrCode: data.totp.qr_code });
+    } catch {
+      setMessage("Could not set up your authenticator. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -48,83 +73,145 @@ export function AdminGate({ status }: { status: AdminStatus }) {
     setBusy(true);
     setMessage(null);
     try {
-      let id = factorId;
-      if (!id) {
+      let factorId = enrollment?.factorId;
+      if (!factorId) {
         const { data, error } = await supabase.auth.mfa.listFactors();
         if (error) throw error;
-        id = data.totp.find((factor) => factor.status === "verified")?.id ?? null;
+        factorId = data.totp[0]?.id;
       }
-      if (!id) throw new Error("Enroll an authenticator first.");
-      const { data: challenge, error: challengeError } = await supabase.auth.mfa.challenge({
-        factorId: id,
-      });
-      if (challengeError) throw challengeError;
-      const { error } = await supabase.auth.mfa.verify({
-        factorId: id,
-        challengeId: challenge.id,
-        code,
-      });
+      if (!factorId) {
+        await router.invalidate();
+        return;
+      }
+      const { error } = await supabase.auth.mfa.challengeAndVerify({ factorId, code });
+      if (error?.code === "mfa_verification_failed") {
+        setMessage("That code didn't match. Enter the current code from your authenticator app.");
+        return;
+      }
       if (error) throw error;
-      await supabase.auth.refreshSession();
       await router.invalidate();
-    } catch (error) {
-      setMessage((error as Error).message);
+    } catch {
+      setMessage("Could not verify the code. Please try again.");
     } finally {
       setBusy(false);
     }
   }
 
+  const signOutFeedback = signOutError && (
+    <p className="m-0 text-sm text-destructive" role="alert">
+      {signOutError}
+    </p>
+  );
+  const signOutLabel = signingOut ? "Signing out…" : "Sign out";
+
   if (status.state === "signed_out")
     return (
-      <div className="lx-card" style={{ maxWidth: 440, margin: "60px auto" }}>
-        <h1>Admin sign in</h1>
-        <p>Use your personal LegacyRX account, then return to this page.</p>
+      <AdminAccessFrame
+        title="Admin sign in"
+        description="Sign in with your individual LegacyRX account to continue."
+      >
         <a className="btn btn-primary" href={`/auth?next=${encodeURIComponent(authReturn)}`}>
           Sign in
         </a>
-      </div>
+      </AdminAccessFrame>
     );
   if (status.state === "forbidden")
     return (
-      <div className="lx-card" style={{ maxWidth: 440, margin: "60px auto" }}>
-        <h1>Access unavailable</h1>
-        <p>This account has no admin role.</p>
-        <button className="btn btn-ghost" onClick={() => void signOut()}>
-          Sign out
+      <AdminAccessFrame title="Access unavailable" description="This account has no admin role.">
+        {signOutFeedback}
+        <button type="button" className="btn btn-ghost" disabled={signingOut} onClick={onSignOut}>
+          {signOutLabel}
+        </button>
+      </AdminAccessFrame>
+    );
+  const needsSetup = !status.hasVerifiedAuthenticator && !enrollment;
+  const feedback = message && (
+    <p className="m-0 text-sm text-destructive" role="alert">
+      {message}
+    </p>
+  );
+  return (
+    <AdminAccessFrame
+      title={needsSetup ? "Set up your authenticator" : "Authenticator required"}
+      description={
+        needsSetup
+          ? "Add LegacyRX Admin to your authenticator app to secure your admin sign-in."
+          : enrollment
+            ? "Scan the QR code with your authenticator app, then enter the code it generates."
+            : "Enter the six-digit code from your existing authenticator app."
+      }
+    >
+      {enrollment && (
+        <img
+          className="mx-auto size-44 rounded-lg border border-line bg-white p-2"
+          src={enrollment.qrCode}
+          alt="Authenticator setup QR code"
+        />
+      )}
+      {needsSetup ? (
+        <div className="grid gap-4">
+          {feedback}
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={controlsDisabled}
+            onClick={() => void enroll()}
+          >
+            {busy ? "Preparing setup…" : "Set up authenticator"}
+          </button>
+        </div>
+      ) : (
+        <form
+          className="grid gap-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!controlsDisabled && code.length === 6) void verify();
+          }}
+        >
+          <div className="grid gap-2">
+            <label htmlFor="admin-authenticator-code" className="text-sm font-semibold">
+              Authenticator code
+            </label>
+            <Input
+              id="admin-authenticator-code"
+              type="text"
+              className="h-12 bg-white font-mono tracking-widest md:text-base"
+              placeholder="000000"
+              value={code}
+              onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              spellCheck={false}
+              required
+              readOnly={controlsDisabled}
+            />
+          </div>
+          {feedback}
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={controlsDisabled || code.length !== 6}
+          >
+            Verify code
+          </button>
+        </form>
+      )}
+      <div className="flex flex-wrap items-center justify-end gap-x-4 border-t border-line pt-2">
+        {status.hasVerifiedAuthenticator && !enrollment && (
+          <p className="lx-muted m-0 mr-auto text-sm">
+            If you can’t access your authenticator, contact your LegacyRX administrator.
+          </p>
+        )}
+        <button
+          type="button"
+          className="lx-muted min-h-11 text-sm underline"
+          disabled={controlsDisabled}
+          onClick={onSignOut}
+        >
+          {signOutLabel}
         </button>
       </div>
-    );
-  return (
-    <div
-      className="lx-card"
-      style={{ maxWidth: 440, margin: "60px auto", display: "grid", gap: 12 }}
-    >
-      <h1>Authenticator required</h1>
-      <p>Enter the six digit code from your authenticator app to continue.</p>
-      {qr && <img src={qr} alt="Authenticator setup QR code" style={{ maxWidth: 220 }} />}
-      <input
-        value={code}
-        onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
-        inputMode="numeric"
-        autoComplete="one-time-code"
-        aria-label="Authenticator code"
-      />
-      <button
-        className="btn btn-primary"
-        disabled={busy || code.length !== 6}
-        onClick={() => void verify()}
-      >
-        Verify code
-      </button>
-      {!qr && (
-        <button className="btn btn-ghost" disabled={busy} onClick={() => void enroll()}>
-          Set up authenticator
-        </button>
-      )}
-      {message && <p role="alert">{message}</p>}
-      <button className="btn btn-ghost" onClick={() => void signOut()}>
-        Sign out
-      </button>
-    </div>
+      {signOutFeedback}
+    </AdminAccessFrame>
   );
 }

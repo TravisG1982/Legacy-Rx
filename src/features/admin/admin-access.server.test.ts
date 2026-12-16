@@ -84,10 +84,9 @@ describe("server admin access", () => {
     expect((await adminStatus()).state).toBe("mfa_required");
   });
   it("uses current staff permissions and immediately sees revocation", async () => {
-    expect((await adminStatus()).permissions).toMatchObject({
-      view_leads: true,
-      delete_leads: false,
-      view_pricing: false,
+    expect(await adminStatus()).toMatchObject({
+      state: "ready",
+      permissions: { view_leads: true, delete_leads: false, view_pricing: false },
     });
     await expect(
       requireAdminAccess("delete_leads", "delete_leads", "funnel_leads"),

@@ -1,4 +1,6 @@
 import { createFileRoute, useRouter } from "@tanstack/react-router";
+import { canViewAdminSection } from "@/features/admin/admin-navigation";
+import { adminSectionPending } from "@/features/admin/admin-pending-options";
 import { adminListPricing } from "@/features/catalog/pricing.functions";
 import type { AdminPricingRow } from "@/features/catalog/pricing-types";
 
@@ -10,8 +12,11 @@ export const Route = createFileRoute("/admin/pricing")({
       { name: "robots", content: "noindex, nofollow" },
     ],
   }),
-  loader: ({ context: { admin } }) =>
-    admin.state === "ready" && admin.permissions?.view_pricing ? adminListPricing() : null,
+  ...adminSectionPending,
+  loader: async ({ parentMatchPromise }) => {
+    const admin = (await parentMatchPromise).loaderData;
+    return canViewAdminSection(admin, "/admin/pricing") ? adminListPricing() : null;
+  },
   errorComponent: () => (
     <div style={{ padding: 40, textAlign: "center" }}>Something went wrong loading pricing.</div>
   ),
