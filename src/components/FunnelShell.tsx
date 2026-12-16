@@ -2,17 +2,21 @@ import type { ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { Wordmark } from "./Brand";
 import { OrderHelp } from "./OrderHelp";
+import { LoadingState } from "./PageLoading";
+import { Skeleton } from "./ui/skeleton";
 import { useFromPrices } from "@/hooks/use-live-prices";
 
 export function FunnelShell({
   pct,
   wide,
   hideTrust,
+  title,
   children,
 }: {
   pct: number;
   wide?: boolean;
   hideTrust?: boolean;
+  title?: string;
   children: ReactNode;
 }) {
   const { semaText } = useFromPrices();
@@ -35,7 +39,10 @@ export function FunnelShell({
       <div className="funnel-progress">
         <div style={{ width: `${pct}%` }} />
       </div>
-      <div className={`funnel-card ${wide ? "wide" : ""}`}>{children}</div>
+      <div className={wide ? "funnel-card wide" : "funnel-card"}>
+        {title && <h2 className="qcard-title">{title}</h2>}
+        {children}
+      </div>
       <OrderHelp />
       {!hideTrust && (
         <div className="trust-icons">
@@ -50,13 +57,23 @@ export function FunnelShell({
           </div>
         </div>
       )}
-      <div className="mini-footer">
+      <footer className="mini-footer">
         © 2026 LegacyRX LLC. All rights reserved.
         <div className="mini-links">
           <Link to="/privacy-policy">Privacy Policy</Link> · <Link to="/hipaa-notice">HIPAA</Link> ·{" "}
           <Link to="/returns-refund-policy">Returns & Refunds</Link>
         </div>
-      </div>
+      </footer>
     </div>
+  );
+}
+
+export function FunnelLoading({ label }: { label: string }) {
+  return (
+    <LoadingState label={label} className="space-y-3 pt-2">
+      <Skeleton className="h-4 w-2/3 max-w-80" />
+      <Skeleton className="h-4 w-1/2 max-w-52" />
+      <Skeleton className="h-12 w-full max-w-56 rounded-full" />
+    </LoadingState>
   );
 }

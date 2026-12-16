@@ -20,6 +20,7 @@ import { trackGa4 } from "@/lib/analytics";
 
 
 export const Route = createFileRoute("/deal-of-the-day")({
+  staticData: { layout: "chromeless" },
   head: () => ({
     meta: [
       { title: "Today's Exclusive Offer - GLP-1 From $168.90/mo | LegacyRX" },

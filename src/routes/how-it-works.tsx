@@ -46,7 +46,15 @@ function HowItWorksPage() {
 
       <section className="lx" style={{ background: "var(--cream-warm)" }}>
         <div className="container-lx lx-grid grid-2" style={{ alignItems: "center" }}>
-          <img loading="lazy" decoding="async" src={boxImage} alt="LegacyRx branded shipping box" style={{ width: "100%", height: "auto", borderRadius: 16, display: "block", objectFit: "cover" }} />
+          <img
+            loading="lazy"
+            decoding="async"
+            src={boxImage}
+            width={1200}
+            height={744}
+            alt="LegacyRx branded shipping box"
+            style={{ width: "100%", height: "auto", borderRadius: 16, display: "block", objectFit: "cover" }}
+          />
           <div>
             <h2>Everything Included. No Hidden Costs.</h2>
             <ul className="hero-points">

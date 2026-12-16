@@ -20,14 +20,6 @@ import { purgeLegacyPromo } from "../lib/funnel-store";
 
 import { purgeLegacyTrackingState } from "../lib/analytics-consent";
 
-const FUNNEL_PATHS = new Set(["/qualify"]);
-const CHROMELESS_PATHS = new Set([
-  "/lander",
-  "/lander-1",
-  "/lander-2",
-  "/deal-of-the-day",
-  "/weekend-sale",
-]);
 const siteUrl = (import.meta.env.VITE_SITE_URL || "https://legacyrx.net").replace(/\/$/, "");
 
 function NotFoundComponent() {
@@ -124,7 +116,7 @@ function RootShell({ children }: { children: ReactNode }) {
       <head>
         <HeadContent />
       </head>
-      <body>
+      <body className="site-shell">
         {children}
         <Scripts />
       </body>
@@ -134,10 +126,10 @@ function RootShell({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const isFunnel = FUNNEL_PATHS.has(pathname);
-  const isChromeless =
-    CHROMELESS_PATHS.has(pathname) || pathname === "/admin" || pathname.startsWith("/admin/");
+  const layout = useRouterState({
+    select: (state) => state.matches.find((match) => match.staticData.layout)?.staticData.layout,
+  });
+  const showSiteChrome = layout === undefined;
 
   // Wipe the old cross-visit promo storage: no discount applies by default.
   useEffect(() => {
@@ -155,16 +147,20 @@ function RootComponent() {
       <a className="skip-link" href="#main-content">
         Skip to main content
       </a>
-      {!isFunnel && !isChromeless && <TrustBar />}
-      {!isFunnel && !isChromeless && <Header />}
+      {showSiteChrome && (
+        <>
+          <TrustBar />
+          <Header />
+        </>
+      )}
       <main
         id="main-content"
         tabIndex={-1}
-        style={isFunnel ? { background: "#f7f5f1", minHeight: "100vh" } : undefined}
+        className={layout === "funnel" ? "site-main site-main--funnel" : "site-main"}
       >
         <Outlet />
       </main>
-      {!isFunnel && !isChromeless && <Footer />}
+      {showSiteChrome && <Footer />}
       <Toaster position="top-right" richColors closeButton duration={5000} />
     </QueryClientProvider>
   );

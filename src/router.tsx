@@ -1,6 +1,13 @@
 import { QueryClient } from "@tanstack/react-query";
 import { createRouter } from "@tanstack/react-router";
+import { PageLoading } from "./components/PageLoading";
 import { routeTree } from "./routeTree.gen";
+
+declare module "@tanstack/react-router" {
+  interface StaticDataRouteOption {
+    layout?: "funnel" | "chromeless";
+  }
+}
 
 export const getRouter = () => {
   const queryClient = new QueryClient();
@@ -9,6 +16,9 @@ export const getRouter = () => {
     routeTree,
     context: { queryClient },
     scrollRestoration: true,
+    defaultPendingComponent: PageLoading,
+    defaultPendingMs: 200,
+    defaultPendingMinMs: 150,
     defaultPreloadStaleTime: 0,
     rewrite: {
       input: ({ url }) => {

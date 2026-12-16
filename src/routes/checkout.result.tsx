@@ -1,7 +1,7 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useState } from "react";
-import { FunnelShell } from "../components/FunnelShell";
+import { FunnelLoading, FunnelShell } from "../components/FunnelShell";
 import { getStripeTestOrderStatus } from "../lib/stripe-test-checkout.functions";
 import {
   openCheckoutIntake,
@@ -14,6 +14,8 @@ import { orderMoney } from "../lib/order-progress";
 
 type CheckoutSearch = { o?: string; t?: string; order?: string; cancelled?: boolean };
 
+const paymentStatusTitle = "Payment status";
+
 export const Route = createFileRoute("/checkout/result")({
   validateSearch: (s: Record<string, unknown>): CheckoutSearch => ({
     o: typeof s.o === "string" ? s.o : undefined,
@@ -25,6 +27,7 @@ export const Route = createFileRoute("/checkout/result")({
         : undefined,
   }),
   ssr: false,
+  staticData: { layout: "funnel" },
   head: () => ({
     meta: [
       { title: "Payment status - LegacyRX" },
@@ -34,6 +37,7 @@ export const Route = createFileRoute("/checkout/result")({
     ],
   }),
   component: CheckoutResultRoute,
+  pendingComponent: CheckoutResultPending,
 });
 
 const MESSAGES: Record<string, string> = {
@@ -49,6 +53,18 @@ const MESSAGES: Record<string, string> = {
 function CheckoutResultRoute() {
   const search = Route.useSearch();
   return <CheckoutResult key={search.order ?? [search.o, search.t].join(":")} {...search} />;
+}
+
+function PaymentStatusLoading() {
+  return <FunnelLoading label="Checking payment status" />;
+}
+
+function CheckoutResultPending() {
+  return (
+    <FunnelShell pct={100} wide title={paymentStatusTitle}>
+      <PaymentStatusLoading />
+    </FunnelShell>
+  );
 }
 
 function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
@@ -150,8 +166,7 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
 
   const refundedAmountCents = state?.refundedAmountCents ?? 0;
   return (
-    <FunnelShell pct={100} wide>
-      <h2 className="qcard-title">Payment status</h2>
+    <FunnelShell pct={100} wide title={paymentStatusTitle}>
       {error ? (
         <p className="qsub" role="alert">
           {error}{" "}
@@ -232,7 +247,7 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
           )}
         </>
       ) : (
-        <p className="qsub">Loading…</p>
+        <PaymentStatusLoading />
       )}
     </FunnelShell>
   );

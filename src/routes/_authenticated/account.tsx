@@ -3,7 +3,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { getMyAccount, getMyOrderReceipt } from "@/lib/account.functions";
-import { OrderHelp } from "@/components/OrderHelp";
+import { AccountFrame, AccountOrdersLoading } from "@/components/AccountFrame";
 import { ClinicalProgress, PaymentProgress } from "@/components/OrderProgress";
 import { orderMoney } from "@/lib/order-progress";
 import { orderStatusMessage } from "@/lib/order-status";
@@ -32,7 +32,18 @@ function AccountPage() {
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    load().then(setData, () => setErr("Could not load your account. Please try again later."));
+    let active = true;
+    load().then(
+      (account) => {
+        if (active) setData(account);
+      },
+      () => {
+        if (active) setErr("Could not load your account. Please try again later.");
+      },
+    );
+    return () => {
+      active = false;
+    };
   }, [load]);
 
   async function signOut() {
@@ -54,75 +65,51 @@ function AccountPage() {
       : "—";
 
   return (
-    <div style={{ maxWidth: 760, margin: "40px auto", padding: "0 16px" }}>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
-        <div>
-          <h1 style={{ fontSize: "1.6rem", margin: 0 }}>My account</h1>
-          <p className="lx-muted" style={{ margin: "4px 0 0" }}>
-            {data?.email}
-          </p>
-        </div>
-        <button className="btn btn-ghost" onClick={() => void signOut()}>
-          Sign out
-        </button>
-      </div>
-      {err && <p style={{ marginTop: 16 }}>{err}</p>}
-
-      <div className="co-box" style={{ marginTop: 20, padding: 20 }}>
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-lg">Orders</h2>
-          <Link className="text-sm underline" to="/contact-us" search={{ subject: "order" }}>
-            Contact support
-          </Link>
-        </div>
-        {data && data.orders.length === 0 && <p className="lx-muted">No orders yet.</p>}
-        {data?.orders.map((o) => (
-          <div
-            key={o.order_number}
-            className="account-order"
-            style={{
-              padding: "10px 0",
-              borderTop: "1px solid var(--border, #eee)",
-            }}
-          >
-            <div>
-              <div style={{ fontWeight: 600 }}>{o.product_name}</div>
-              <div className="lx-muted" style={{ fontSize: ".8rem" }}>
-                #{o.order_number} · {fmt(o.created_at)}
-              </div>
-            </div>
-            <div className="account-order-summary">
-              <div>{orderMoney.format(o.total)}</div>
-              <div className="lx-muted" style={{ fontSize: ".85rem" }}>
-                <PaymentProgress order={o} fallback={orderStatusMessage(o.status)} />
-                <ClinicalProgress order={o} />
-              </div>
-              {o.receiptOrderId && (
-                <OrderReceiptButton orderId={o.receiptOrderId} orderNumber={o.order_number} />
-              )}
-              {o.intakeOrderId && (
-                <Link
-                  className="mt-2 block text-sm underline"
-                  to="/checkout/result"
-                  search={{ order: o.intakeOrderId }}
-                >
-                  Complete Intake
-                </Link>
-              )}
+    <AccountFrame
+      email={data?.email}
+      notice={err}
+      onSignOut={() => void signOut()}
+      orderNumbers={data?.orders.map((order) => order.order_number)}
+    >
+      {!data && !err && <AccountOrdersLoading />}
+      {data && data.orders.length === 0 && <p className="lx-muted">No orders yet.</p>}
+      {data?.orders.map((o) => (
+        <div
+          key={o.order_number}
+          className="account-order"
+          style={{
+            padding: "10px 0",
+            borderTop: "1px solid var(--border, #eee)",
+          }}
+        >
+          <div>
+            <div style={{ fontWeight: 600 }}>{o.product_name}</div>
+            <div className="lx-muted" style={{ fontSize: ".8rem" }}>
+              #{o.order_number} · {fmt(o.created_at)}
             </div>
           </div>
-        ))}
-      </div>
-      {data && <OrderHelp orderNumbers={data.orders.map((order) => order.order_number)} />}
-    </div>
+          <div className="account-order-summary">
+            <div>{orderMoney.format(o.total)}</div>
+            <div className="lx-muted" style={{ fontSize: ".85rem" }}>
+              <PaymentProgress order={o} fallback={orderStatusMessage(o.status)} />
+              <ClinicalProgress order={o} />
+            </div>
+            {o.receiptOrderId && (
+              <OrderReceiptButton orderId={o.receiptOrderId} orderNumber={o.order_number} />
+            )}
+            {o.intakeOrderId && (
+              <Link
+                className="mt-2 block text-sm underline"
+                to="/checkout/result"
+                search={{ order: o.intakeOrderId }}
+              >
+                Complete Intake
+              </Link>
+            )}
+          </div>
+        </div>
+      ))}
+    </AccountFrame>
   );
 }
 

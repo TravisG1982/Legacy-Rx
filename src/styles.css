@@ -82,7 +82,7 @@
 
 @layer base {
   * { border-color: var(--color-border); }
-  html { scroll-behavior: smooth; }
+  html { scroll-behavior: smooth; scrollbar-gutter: stable; }
   body {
     margin: 0;
     font-family: var(--body);
@@ -103,6 +103,20 @@
   h3 { font-size: 1.35rem; }
   p { margin: 0 0 1rem; }
   a { color: var(--burgundy); text-decoration: none; }
+}
+
+/* Keep the footer in document flow, with the main content filling any spare height. */
+.site-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+.site-main { flex: 1 0 auto; min-width: 0; }
+.site-main--funnel {
+  display: flex;
+  flex-direction: column;
+  background: var(--cream-warm);
 }
 
 /* ===== LegacyRX component classes (ported from prototype) ===== */
@@ -150,6 +164,8 @@ section.lx { padding: 48px 0; }
 
 .img-slot { border: 2px dashed rgba(180,35,44,.32); background: repeating-linear-gradient(45deg, rgba(180,35,44,.03), rgba(180,35,44,.03) 12px, transparent 12px, transparent 24px); border-radius: var(--radius); display: flex; align-items: center; justify-content: center; text-align: center; color: var(--burgundy-soft); font-size: .82rem; font-weight: 600; letter-spacing: .03em; padding: 20px; min-height: 120px; }
 .img-slot.tall { min-height: 440px; }
+.medication-image { margin-bottom: 18px; padding: 16px; }
+.medication-image img { width: 100%; max-width: 300px; height: auto; }
 
 .lx-grid { display: grid; gap: 24px; }
 .grid-3 { grid-template-columns: repeat(3, 1fr); }
@@ -257,19 +273,29 @@ a.trust-badge:hover { transform: translateY(-1px); box-shadow: 0 10px 22px -8px 
 .disclaimer-band { background: var(--cream-warm); padding: 14px 0 22px; font-size: .8rem; color: #4F6F6C; }
 
 /* Funnel */
-.funnel { max-width: 1040px; margin: 0 auto; padding: 0 16px calc(140px + env(safe-area-inset-bottom)); }
+.funnel {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 0 16px calc(24px + env(safe-area-inset-bottom));
+}
+.funnel:has(.funnel-sticky-bar) { padding-bottom: calc(146px + env(safe-area-inset-bottom)); }
 .funnel-logo { text-align: center; padding: 18px 0 0; }
-.offer-banner { background: var(--ink); color: #fff; text-align: center; padding: 11px 14px; border-radius: 8px; margin: 14px auto 0; max-width: 760px; font-size: .9rem; font-weight: 600; }
+.offer-banner { background: var(--ink); color: #fff; text-align: center; padding: 11px 14px; border-radius: 8px; margin: 14px auto 0; width: 100%; max-width: 760px; font-size: .9rem; font-weight: 600; }
 .offer-banner .pill { background: #e6b800; color: #1a1207; font-size: .66rem; font-weight: 800; letter-spacing: .06em; padding: 3px 8px; border-radius: 5px; margin-right: 8px; }
 .offer-banner .countdown { color: #ffd87a; }
-.funnel-progress { max-width: 520px; margin: 26px auto 0; height: 6px; background: var(--cream-warm); border-radius: 999px; overflow: hidden; }
+.funnel-progress { width: 100%; max-width: 520px; margin: 26px auto 0; height: 6px; background: var(--line); border-radius: 999px; overflow: hidden; }
 .funnel-progress > div { height: 100%; background: var(--burgundy); transition: width .35s; }
-.funnel-card { background: #fff; border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 24px 60px -30px rgba(180,35,44,.4); padding: 32px 32px 108px; max-width: 640px; margin: 24px auto 0; }
-.funnel-card.wide { max-width: 1000px; }
+.funnel-card { background: #fff; border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 24px 60px -30px rgba(180,35,44,.4); padding: 32px; width: 100%; max-width: 640px; margin: 24px auto 0; }
+.funnel-card.wide { max-width: 1000px; min-height: 16rem; }
 .trust-icons { display: flex; justify-content: center; gap: 46px; margin: 34px 0 0; flex-wrap: wrap; }
 .trust-icons > div { display: flex; flex-direction: column; align-items: center; gap: 8px; font-weight: 700; font-size: .82rem; color: var(--burgundy); }
 .trust-icons .ti { width: 48px; height: 48px; border-radius: 999px; background: var(--burgundy); color: var(--cream); display: flex; align-items: center; justify-content: center; font-size: 1.15rem; }
-.mini-footer { position: relative; z-index: 1; text-align: center; color: var(--muted); font-size: .82rem; margin-top: 30px; padding-top: 24px; border-top: 1px solid var(--line); }
+.mini-footer { position: relative; z-index: 1; text-align: center; color: var(--muted); font-size: .82rem; margin-top: auto; padding-top: 30px; }
+.mini-footer::before { content: ""; display: block; border-top: 1px solid var(--line); margin-bottom: 24px; }
 .mini-links { margin-top: 8px; }
 .mini-links a { color: var(--burgundy-soft); text-decoration: none; margin: 0 3px; }
 .mini-links button { padding: 0; border: 0; background: none; color: var(--burgundy-soft); font: inherit; cursor: pointer; }
@@ -437,7 +463,7 @@ a.trust-badge:hover { transform: translateY(-1px); box-shadow: 0 10px 22px -8px 
   .plan { padding: 26px 22px; }
   .lx-card { padding: 22px; }
   .yesno, .med-toggle { grid-template-columns: 1fr; }
-  .funnel-card { padding: 22px 22px 104px; }
+  .funnel-card { padding: 22px; }
   .trustbar { font-size: .74rem; line-height: 1.35; padding: 8px 10px; }
 }
 @media (max-width: 560px) {
@@ -511,9 +537,6 @@ a.trust-badge:hover { transform: translateY(-1px); box-shadow: 0 10px 22px -8px 
 @media (prefers-reduced-motion: reduce) {
   .blog-card, .blog-card-image { transition: none; }
 }
-
-body { padding-bottom: 0; }
-body:has(.funnel-sticky-bar) main { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
 
 
 
@@ -746,6 +769,7 @@ body:has(.funnel-sticky-bar) main { padding-bottom: calc(96px + env(safe-area-in
 
 /* Order help: ready-made quick answers (not an AI chat) */
 .order-help { max-width: 640px; margin: 24px auto 0; padding: 0 16px; }
+.funnel > .order-help { width: 100%; }
 .order-help-toggle { width: 100%; display: grid; gap: 2px; text-align: left; background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--primary); border-radius: 14px; padding: 14px 16px; color: var(--foreground); cursor: pointer; }
 .order-help-toggle:hover { border-color: var(--primary); }
 .order-help-toggle-title { font-weight: 700; }

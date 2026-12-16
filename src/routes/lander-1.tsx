@@ -7,6 +7,7 @@ import footerLogo from "@/assets/legacyrx-cream.webp";
 import { useFromPrices } from "@/hooks/use-live-prices";
 
 export const Route = createFileRoute("/lander-1")({
+  staticData: { layout: "chromeless" },
   head: () => ({
     meta: [
       { title: "LegacyRX | GLP-1 Weight Management You Can Afford" },

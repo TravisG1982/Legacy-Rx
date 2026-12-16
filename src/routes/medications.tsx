@@ -18,6 +18,14 @@ export const Route = createFileRoute("/medications")({
   component: MedicationsPage,
 });
 
+function MedicationImage({ src, alt }: { src: string; alt: string }) {
+  return (
+    <div className="img-slot medication-image">
+      <img loading="lazy" decoding="async" src={src} alt={alt} width={700} height={700} />
+    </div>
+  );
+}
+
 function MedicationsPage() {
   const { semaText, tirzText } = useFromPrices();
   return (
@@ -33,7 +41,7 @@ function MedicationsPage() {
           </div>
           <div className="lx-grid grid-2" style={{ marginTop: 40 }}>
             <div className="lx-card">
-              <div className="img-slot" style={{ marginBottom: 18, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}><img loading="lazy" decoding="async" src={semaVial} alt="Compounded Semaglutide vial" style={{ maxHeight: 300, width: "auto", objectFit: "contain" }} /></div>
+              <MedicationImage src={semaVial} alt="Compounded Semaglutide vial" />
               <h3>Compounded Semaglutide - {semaText}/month</h3>
               <p className="lx-muted">
                 A GLP-1 receptor agonist that helps regulate appetite and blood sugar, supporting gradual, sustained
@@ -42,7 +50,7 @@ function MedicationsPage() {
               <Link className="btn btn-primary" to="/qualify">See if you qualify</Link>
             </div>
             <div className="lx-card">
-              <div className="img-slot" style={{ marginBottom: 18, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}><img loading="lazy" decoding="async" src={tirzVial} alt="Compounded Tirzepatide vial" style={{ maxHeight: 300, width: "auto", objectFit: "contain" }} /></div>
+              <MedicationImage src={tirzVial} alt="Compounded Tirzepatide vial" />
               <h3>Compounded Tirzepatide - {tirzText}/month</h3>
               <p className="lx-muted">
                 A dual agonist that activates both GLP-1 and GIP receptors, offering maximum savings &amp; results for

@@ -12,6 +12,8 @@ export function Footer() {
               loading="lazy"
               decoding="async"
               src={creamLogo}
+              width={600}
+              height={147}
               alt="LegacyRX"
               style={{
                 height: 40,
