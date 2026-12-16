@@ -101,14 +101,15 @@ function callReceipt() {
   );
 }
 
-function callAccount() {
+function callAccountFunction(
+  name: "getMyAccount" | "getMyAccountAccess" | "getMyOrders" = "getMyAccount",
+) {
   return runWithStartContext(
     {
       contextAfterGlobalMiddlewares: { userId: "user-1" },
       request: new Request("http://localhost"),
     } as never,
-    () =>
-      fns.getMyAccount_createServerFn_handler({ data: undefined, context: { userId: "user-1" } }),
+    () => fns[`${name}_createServerFn_handler`]({ data: undefined, context: { userId: "user-1" } }),
   );
 }
 
@@ -145,9 +146,32 @@ beforeEach(() => {
   ];
 });
 
+describe("account route data (synthetic)", () => {
+  it("loads the header role without touching orders or claiming guest records", async () => {
+    mocks.adminRole = "staff";
+    const { result } = await callAccountFunction("getMyAccountAccess");
+    expect(result).toEqual({ userId: "user-1", hasAdminRole: true });
+    expect(mocks.tables).toEqual(["admin_roles"]);
+    expect(mocks.verifiedAccountEmail).not.toHaveBeenCalled();
+    expect(mocks.setResponseHeader).toHaveBeenCalledWith("Cache-Control", "no-store");
+  });
+
+  it("loads verified orders without looking up the header role", async () => {
+    const { result } = await callAccountFunction("getMyOrders");
+    expect(result.userId).toBe("user-1");
+    expect(result.orders.map((order: { order_number: string }) => order.order_number)).toEqual([
+      "LRX-1",
+      "LRX-3",
+    ]);
+    expect(mocks.tables).toEqual(["order_overviews"]);
+    expect(mocks.verifiedAccountEmail).toHaveBeenCalledWith("user-1");
+    expect(mocks.setResponseHeader).toHaveBeenCalledWith("Cache-Control", "no-store");
+  });
+});
+
 describe("account data (synthetic)", () => {
   it("returns only the verified email's orders and no subscription or billing data", async () => {
-    const out = await callAccount();
+    const out = await callAccountFunction();
     expect(out.result).toEqual({
       email: "verified@example.com",
       hasAdminRole: false,
@@ -176,21 +200,21 @@ describe("account data (synthetic)", () => {
 
   it.each(["owner", "staff"] as const)("returns the current %s role as a boolean", async (role) => {
     mocks.adminRole = role;
-    expect((await callAccount()).result.hasAdminRole).toBe(true);
+    expect((await callAccountFunction()).result.hasAdminRole).toBe(true);
     expect(mocks.adminRoleFilter).toHaveBeenCalledWith("user_id", "user-1");
   });
 
   it("keeps orders available and hides the admin link if the role lookup fails", async () => {
     mocks.adminRole = "owner";
     mocks.adminRoleError = true;
-    const { result } = await callAccount();
+    const { result } = await callAccountFunction();
     expect(result.orders).toHaveLength(2);
     expect(result.hasAdminRole).toBe(false);
   });
 
   it("shows a cancellation request without taking away the payment receipt", async () => {
     mocks.rows[0] = { ...mocks.rows[0], cancellation_requested: true };
-    const out = await callAccount();
+    const out = await callAccountFunction();
     expect(out.result.orders[0]).toMatchObject({
       payment_status: "paid",
       cancellation_requested: true,
@@ -211,7 +235,7 @@ describe("account data (synthetic)", () => {
         refund_status: refundStatus,
         refund_failed: true,
       };
-      const out = await callAccount();
+      const out = await callAccountFunction();
       expect(out.result.orders[0]).toMatchObject({
         refund_failed: true,
         receiptOrderId: orderId,

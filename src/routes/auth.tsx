@@ -1,9 +1,9 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { Eye, EyeOff } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { LoadingState } from "@/components/PageLoading";
 import { Skeleton } from "@/components/ui/skeleton";
 import { supabase } from "@/integrations/supabase/client";
+import { MIN_PASSWORD_LENGTH, PasswordInput } from "@/features/auth/PasswordInput";
 import {
   authRedirectUrl,
   cancelAuthCallbackPending,
@@ -170,35 +170,18 @@ function AuthPage() {
               onChange={(e) => setEmail(e.target.value)}
             />
           </div>
-          <div className="field">
-            <label htmlFor="auth-password">Password</label>
-            <div className="auth-password">
-              <input
-                id="auth-password"
-                type={showPassword ? "text" : "password"}
-                required
-                minLength={8}
-                placeholder="••••••••"
-                autoComplete={mode === "in" ? "current-password" : "new-password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-              />
-              <button
-                type="button"
-                className="auth-password-toggle"
-                aria-label={showPassword ? "Hide password" : "Show password"}
-                aria-controls="auth-password"
-                disabled={busy}
-                onClick={() => setShowPassword((visible) => !visible)}
-              >
-                {showPassword ? (
-                  <EyeOff size={18} aria-hidden="true" />
-                ) : (
-                  <Eye size={18} aria-hidden="true" />
-                )}
-              </button>
-            </div>
-          </div>
+          <PasswordInput
+            id="auth-password"
+            label="Password"
+            required
+            minLength={MIN_PASSWORD_LENGTH}
+            autoComplete={mode === "in" ? "current-password" : "new-password"}
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            visible={showPassword}
+            onVisibilityChange={setShowPassword}
+            disabled={busy}
+          />
           <button className="btn btn-primary" disabled={busy}>
             {busy ? "Please wait..." : mode === "in" ? "Sign in" : "Create account"}
           </button>

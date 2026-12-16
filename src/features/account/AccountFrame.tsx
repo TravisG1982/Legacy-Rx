@@ -1,8 +1,8 @@
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
-import { LoadingState } from "@/components/PageLoading";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { AccountNavigation } from "./AccountNavigation";
 
 const accountActionClass = "row-start-1 h-11 rounded-full border-primary px-2";
 
@@ -11,12 +11,14 @@ export function AccountFrame({
   hasAdminRole,
   notice,
   onSignOut,
+  signingOut,
   children,
 }: {
   email?: string;
   hasAdminRole?: boolean;
   notice?: string | null;
   onSignOut?: () => void;
+  signingOut?: boolean;
   children: ReactNode;
 }) {
   return (
@@ -29,7 +31,7 @@ export function AccountFrame({
               {email}
             </span>
           ) : (
-            !notice && <Skeleton aria-hidden="true" className="h-4 w-40 max-w-full" />
+            !onSignOut && <Skeleton aria-hidden="true" className="h-4 w-40 max-w-full" />
           )}
         </div>
         <div className="col-start-2 row-start-1 grid grid-cols-[4rem_5.5rem] items-center gap-2 sm:row-span-2 sm:grid-cols-[9rem_7rem]">
@@ -50,6 +52,7 @@ export function AccountFrame({
               type="button"
               variant="outline"
               className={`col-start-2 ${accountActionClass}`}
+              disabled={signingOut}
               onClick={onSignOut}
             >
               Sign out
@@ -59,46 +62,13 @@ export function AccountFrame({
           )}
         </div>
       </header>
-      <section className="co-box mt-5 min-h-72 sm:min-h-56" aria-labelledby="account-orders">
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <h2 id="account-orders" className="text-lg">
-            Orders
-          </h2>
-          <Link className="text-sm underline" to="/contact-us" search={{ subject: "order" }}>
-            Contact support
-          </Link>
-        </div>
-        {children}
-        {notice && (
-          <p className="m-0 mt-3 text-sm text-destructive" role="alert">
-            {notice}
-          </p>
-        )}
-      </section>
+      <AccountNavigation />
+      {notice && (
+        <p className="mt-3 text-sm text-destructive" role="alert">
+          {notice}
+        </p>
+      )}
+      {children}
     </div>
-  );
-}
-
-export function AccountOrdersLoading() {
-  return (
-    <LoadingState label="Loading your orders" className="account-order border-t border-line py-3">
-      <div className="space-y-2">
-        <Skeleton className="h-4 w-40 max-w-full" />
-        <Skeleton className="h-4 w-56 max-w-full" />
-      </div>
-      <div className="grid gap-2 sm:justify-items-end">
-        <Skeleton className="h-4 w-20" />
-        <Skeleton className="h-4 w-24" />
-        <Skeleton className="h-4 w-24" />
-      </div>
-    </LoadingState>
-  );
-}
-
-export function AccountPending() {
-  return (
-    <AccountFrame>
-      <AccountOrdersLoading />
-    </AccountFrame>
   );
 }

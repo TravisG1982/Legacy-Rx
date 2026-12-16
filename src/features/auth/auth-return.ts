@@ -5,10 +5,22 @@ const KEY = "legacyrx:auth-return";
 const PENDING_KEY = "legacyrx:auth-return-pending";
 const MAX_PENDING_MS = 10 * 60 * 1000;
 
+export const accountSettingsPath = "/account/settings";
+const accountSettingsSignIn = `/auth?next=${encodeURIComponent(accountSettingsPath)}`;
+
+export function isAccountSettingsPath(pathname: string): boolean {
+  return pathname === accountSettingsPath || pathname === `${accountSettingsPath}/`;
+}
+
+export function accountSignInPath(pathname: string): string {
+  return isAccountSettingsPath(pathname) ? accountSettingsSignIn : "/auth";
+}
+
 export type AuthReturnRoute =
   | "/admin"
   | AdminSectionPath
   | "/account"
+  | typeof accountSettingsPath
   | `/checkout/${MedKey}`
   | `/checkout/result?order=${string}`;
 
@@ -21,6 +33,7 @@ export function allowedAuthReturn(value: string | null): AuthReturnRoute {
   if (med && isMedKey(med)) return `/checkout/${med}`;
   const order = value?.match(/^\/checkout\/result\?order=([0-9a-f-]{36})$/i)?.[1];
   if (order) return `/checkout/result?order=${order}`;
+  if (value && isAccountSettingsPath(value)) return accountSettingsPath;
   return value === "/admin" || isAdminSectionPath(value) ? value : "/account";
 }
 

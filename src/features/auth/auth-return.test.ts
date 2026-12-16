@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  accountSignInPath,
   authRedirectUrl,
   consumeAuthReturn,
   markAuthCallbackPending,
@@ -25,18 +26,30 @@ function storage(): Storage {
 }
 
 describe("Supabase Auth return route", () => {
-  it.each(["/admin", "/admin/orders", "/admin/leads", "/admin/pricing", "/admin/staff"])(
-    "returns to %s after a Google OAuth callback and consumes the intent",
-    (route) => {
-      const tab = storage();
-      prepareAuthReturn(`?next=${encodeURIComponent(route)}`, "", tab);
-      markAuthCallbackPending(tab);
-      expect(authRedirectUrl("https://legacyrx.net")).toBe("https://legacyrx.net/auth");
-      prepareAuthReturn("?code=synthetic-oauth-code", "", tab);
-      expect(consumeAuthReturn(tab)).toBe(route);
-      expect(consumeAuthReturn(tab)).toBe("/account");
-    },
-  );
+  it("uses the same Settings return path when the account URL has a trailing slash", () => {
+    const tab = storage();
+    const signIn = accountSignInPath("/account/settings/");
+    expect(signIn).toBe("/auth?next=%2Faccount%2Fsettings");
+    prepareAuthReturn("?next=%2Faccount%2Fsettings%2F", "", tab);
+    expect(consumeAuthReturn(tab)).toBe("/account/settings");
+  });
+
+  it.each([
+    "/admin",
+    "/admin/orders",
+    "/admin/leads",
+    "/admin/pricing",
+    "/admin/staff",
+    "/account/settings",
+  ])("returns to %s after a Google OAuth callback and consumes the intent", (route) => {
+    const tab = storage();
+    prepareAuthReturn(`?next=${encodeURIComponent(route)}`, "", tab);
+    markAuthCallbackPending(tab);
+    expect(authRedirectUrl("https://legacyrx.net")).toBe("https://legacyrx.net/auth");
+    prepareAuthReturn("?code=synthetic-oauth-code", "", tab);
+    expect(consumeAuthReturn(tab)).toBe(route);
+    expect(consumeAuthReturn(tab)).toBe("/account");
+  });
   it("returns to account for an invalid route or a callback on another device", () => {
     const tab = storage();
     prepareAuthReturn("?next=https://attacker.example", "", tab);
