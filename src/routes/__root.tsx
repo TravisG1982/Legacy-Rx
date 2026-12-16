@@ -22,6 +22,7 @@ import { purgeLegacyTrackingState } from "@/features/analytics/analytics-consent
 import { publicSiteOrigin } from "../lib/site-url";
 
 const siteUrl = publicSiteOrigin(import.meta.env.VITE_SITE_URL);
+const socialImageUrl = siteUrl && `${siteUrl}/og-image.png`;
 
 function NotFoundComponent() {
   return (
@@ -90,8 +91,12 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
         content:
           "Doctor-prescribed compounded GLP-1 treatment. Flat monthly pricing. Start your assessment with a U.S.-licensed clinician.",
       },
-      { property: "og:image", content: `${siteUrl}/og-image.png` },
-      { name: "twitter:image", content: `${siteUrl}/og-image.png` },
+      ...(socialImageUrl
+        ? [
+            { property: "og:image", content: socialImageUrl },
+            { name: "twitter:image", content: socialImageUrl },
+          ]
+        : []),
     ],
     links: [
       { rel: "preconnect", href: "https://fonts.googleapis.com" },

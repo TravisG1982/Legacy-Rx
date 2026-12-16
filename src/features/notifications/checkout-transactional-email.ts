@@ -1,4 +1,4 @@
-import { publicSiteOrigin } from "../../lib/site-url.ts";
+import { requirePublicSiteOrigin } from "../../lib/site-url.ts";
 
 const templates = {
   payment: {
@@ -39,7 +39,7 @@ export function checkoutTransactionalEmail(
   kind: keyof typeof templates,
   configuredSiteUrl?: string,
 ) {
-  const origin = publicSiteOrigin(configuredSiteUrl);
+  const origin = requirePublicSiteOrigin(configuredSiteUrl);
   const account = new URL("/account", origin).href;
   const support = new URL("/contact-us", origin).href;
   const { subject, paragraphs, action } = templates[kind];
