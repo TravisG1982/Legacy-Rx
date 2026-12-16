@@ -25,7 +25,7 @@ function storage(): Storage {
 }
 
 describe("Supabase Auth return route", () => {
-  it.each(["/admin", "/travis"])(
+  it.each(["/admin", "/admin/orders", "/admin/leads", "/admin/pricing", "/admin/staff"])(
     "returns to %s after a Google OAuth callback and consumes the intent",
     (route) => {
       const tab = storage();
@@ -68,8 +68,13 @@ describe("Supabase Auth return route", () => {
   });
   it("keeps the intent after an OAuth error so the same tab can retry", () => {
     const tab = storage();
-    prepareAuthReturn("?next=%2Ftravis", "", tab);
+    prepareAuthReturn("?next=%2Fadmin%2Fstaff", "", tab);
     prepareAuthReturn("?error=access_denied", "", tab);
-    expect(consumeAuthReturn(tab)).toBe("/travis");
+    expect(consumeAuthReturn(tab)).toBe("/admin/staff");
+  });
+  it("rejects the retired admin URL", () => {
+    const tab = storage();
+    prepareAuthReturn("?next=%2Ftravis", "", tab);
+    expect(consumeAuthReturn(tab)).toBe("/account");
   });
 });

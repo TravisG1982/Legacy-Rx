@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   begin: vi.fn(),
   getPayment: vi.fn(),
   visit: vi.fn(),
+  getProgress: vi.fn(),
   contact: vi.fn(),
   mode: vi.fn<() => "test" | "live">(),
 }));
@@ -25,6 +26,7 @@ vi.mock("./stripe-checkout-config.server", () => ({
 vi.mock("./stripe-order-checkout.server", () => ({
   startStripeOrderCheckout: mocks.begin,
   loadCheckoutForViewer: mocks.getPayment,
+  loadStripeCheckoutProgress: mocks.getProgress,
 }));
 vi.mock("./beluga-visits.server", () => ({ continueBelugaOrderVisit: mocks.visit }));
 vi.mock("./assessment.server", () => ({ completedBelugaContact: mocks.contact }));
@@ -46,6 +48,8 @@ const start = () =>
   );
 const intake = () =>
   request(() => handlers.openCheckoutIntake_createServerFn_handler({ data: { orderId } }));
+const read = () =>
+  request(() => handlers.readCheckout_createServerFn_handler({ data: { orderId } }));
 const offer = {
   pharmacyId: "synthetic",
   patientPreference: [
@@ -61,6 +65,13 @@ const payment = {
   plan_id: "3",
   email,
 };
+const paidProgress = {
+  payment_status: "paid",
+  refund_status: null,
+  refund_failed: false,
+  refunded_amount_cents: 0,
+  cancellation_requested: false,
+};
 
 beforeAll(async () => {
   await import("./beluga-checkout.server");
@@ -74,6 +85,7 @@ beforeEach(() => {
     data: { user: { id: "owner", email, email_confirmed_at: "2026-12-01" } },
   });
   mocks.getPayment.mockResolvedValue(payment);
+  mocks.getProgress.mockResolvedValue(paidProgress);
   mocks.begin.mockResolvedValue("https://checkout.stripe.com/example");
   mocks.contact.mockResolvedValue({
     firstName: "Synthetic",
@@ -130,6 +142,7 @@ it("requires an owned paid order and returns the full form link", async () => {
   mocks.getPayment.mockResolvedValueOnce({ ...payment, refund_requested_at: "now" });
   expect((await intake()).error).toBeTruthy();
   expect(mocks.visit).not.toHaveBeenCalled();
+  expect(mocks.getProgress).not.toHaveBeenCalled();
   mocks.visit.mockImplementation(async (_order, _mode, loadContact) => {
     expect(await loadContact()).toMatchObject({ dateOfBirth: "1990-01-01", ...offer });
     return { status: "created", formLink };
@@ -137,6 +150,66 @@ it("requires an owned paid order and returns the full form link", async () => {
   expect((await intake()).result).toEqual({ state: "ready", url: formLink });
   expect(mocks.getPayment).toHaveBeenLastCalledWith(orderId, "test", { id: "owner", email });
   expect(mocks.visit).toHaveBeenCalledWith(orderId, "test", expect.any(Function));
+});
+
+it("keeps a paid order visible but withholds its intake link after a cancellation request", async () => {
+  mocks.getProgress.mockResolvedValue({ ...paidProgress, cancellation_requested: true });
+  expect((await read()).result).toMatchObject({
+    status: "paid",
+    cancellationRequested: true,
+    canContinueIntake: false,
+  });
+  expect((await intake()).result).toEqual({ state: "cancellation_requested" });
+  expect(mocks.getProgress).toHaveBeenCalledTimes(2);
+  expect(mocks.getProgress).toHaveBeenLastCalledWith(orderId, "test");
+  expect(mocks.visit).not.toHaveBeenCalled();
+});
+
+it("reports a failed attempt alongside a confirmed partial refund and removes the full Sandbox refund action", async () => {
+  expect((await read()).result).toMatchObject({ sandboxFullRefundAvailable: true });
+  mocks.getProgress.mockResolvedValue({
+    ...paidProgress,
+    refund_status: "succeeded",
+    refund_failed: true,
+    refunded_amount_cents: 500,
+  });
+  expect((await read()).result).toMatchObject({
+    status: "paid",
+    refundStatus: "succeeded",
+    refundFailed: true,
+    refundedAmountCents: 500,
+    sandboxFullRefundAvailable: false,
+    canContinueIntake: true,
+  });
+
+  // A ledger update between the payment lookup and progress lookup should win.
+  mocks.getProgress.mockResolvedValue({
+    ...paidProgress,
+    payment_status: "refunded",
+    refund_status: "succeeded",
+    refunded_amount_cents: 19900,
+  });
+  expect((await read()).result).toMatchObject({ status: "refunded", canContinueIntake: false });
+});
+
+it("blocks intake during an active staff refund and preserves the existing full refund retry", async () => {
+  mocks.getProgress.mockResolvedValue({ ...paidProgress, refund_status: "pending" });
+  expect((await read()).result).toMatchObject({
+    refundStatus: "pending",
+    sandboxFullRefundAvailable: false,
+    canContinueIntake: false,
+  });
+  expect((await intake()).result).toEqual({ state: "review" });
+  expect(mocks.visit).not.toHaveBeenCalled();
+
+  mocks.getPayment.mockResolvedValue({ ...payment, refund_requested_at: "now" });
+  expect((await read()).result).toMatchObject({ sandboxFullRefundAvailable: true });
+  mocks.getPayment.mockResolvedValue({
+    ...payment,
+    refund_requested_at: "now",
+    refund_status: "failed",
+  });
+  expect((await read()).result).toMatchObject({ sandboxFullRefundAvailable: false });
 });
 
 it("returns to the same intake after assessment expiry or an ambiguous Beluga reply", async () => {

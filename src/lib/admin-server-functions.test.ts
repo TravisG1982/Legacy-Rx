@@ -4,46 +4,172 @@ import { runWithStartContext } from "@tanstack/start-storage-context";
 const fixture = vi.hoisted(() => ({
   userId: "00000000-0000-0000-0000-000000000001",
   header: null as string | null,
-  role: null as null | { role: "owner" | "staff"; view_leads: boolean; delete_leads: boolean; view_pricing: boolean },
+  role: null as null | {
+    role: "owner" | "staff";
+    view_orders: boolean;
+    manage_order_notes: boolean;
+    export_orders: boolean;
+    manage_order_refunds: boolean;
+    view_leads: boolean;
+    delete_leads: boolean;
+    view_pricing: boolean;
+  },
   aal: "aal2",
   factors: [{ factor_type: "totp", status: "verified" }],
-  audit: [] as Array<{ action: string; object_id?: string | null; result: string; actor_id?: string | null }>,
+  audit: [] as Array<{
+    action: string;
+    object_id?: string | null;
+    result: string;
+    actor_id?: string | null;
+  }>,
   deleted: [] as string[],
   deleteError: false,
+  staffCalls: [] as Array<{ name: string; args: Record<string, unknown> }>,
+  orderFilters: [] as Array<[operator: string, column: string, value: unknown]>,
+  stripeMode: "live" as "test" | "live",
+  sandboxRefunds: [] as object[],
+  closedSandboxRefunds: [] as object[],
 }));
 const actorId = fixture.userId;
 const leadId = "00000000-0000-0000-0000-000000000002";
-const none = { role: "staff" as const, view_leads: false, delete_leads: false, view_pricing: false };
+const none = {
+  role: "staff" as const,
+  view_orders: false,
+  manage_order_notes: false,
+  export_orders: false,
+  manage_order_refunds: false,
+  view_leads: false,
+  delete_leads: false,
+  view_pricing: false,
+};
 
 vi.mock("@tanstack/react-start/server", () => ({
   getRequest: () => ({ headers: { get: () => fixture.header } }),
+  setResponseHeader: () => {},
 }));
 vi.mock("@/integrations/supabase/client.server", () => ({
   supabaseAdmin: {
     auth: {
-      getUser: async () => ({ data: { user: { id: fixture.userId, email_confirmed_at: "2026-01-01" } }, error: null }),
-      getClaims: async () => ({ data: { claims: { sub: fixture.userId, aal: fixture.aal, amr: [{ method: "totp" }] } }, error: null }),
-      admin: { mfa: { listFactors: async () => ({ data: { factors: fixture.factors }, error: null }) } },
+      getUser: async () => ({
+        data: { user: { id: fixture.userId, email_confirmed_at: "2026-01-01" } },
+        error: null,
+      }),
+      getClaims: async () => ({
+        data: { claims: { sub: fixture.userId, aal: fixture.aal, amr: [{ method: "totp" }] } },
+        error: null,
+      }),
+      admin: {
+        mfa: { listFactors: async () => ({ data: { factors: fixture.factors }, error: null }) },
+      },
     },
     from: (table: string) => {
-      if (table === "admin_roles") return { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: fixture.role, error: null }) }) }) };
-      if (table === "admin_audit_log") return { insert: async (row: typeof fixture.audit[number]) => { fixture.audit.push(row); return { error: null }; } };
-      if (table === "funnel_leads") return { select: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }) };
-      if (table === "orders") return { select: () => ({ eq: () => ({ neq: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }) }) }) };
+      if (table === "admin_roles")
+        return {
+          select: () => ({
+            eq: () => ({ maybeSingle: async () => ({ data: fixture.role, error: null }) }),
+          }),
+        };
+      if (table === "admin_audit_log")
+        return {
+          insert: async (row: (typeof fixture.audit)[number]) => {
+            fixture.audit.push(row);
+            return { error: null };
+          },
+        };
+      if (table === "funnel_leads")
+        return {
+          select: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }),
+        };
+      if (table === "orders")
+        return {
+          select: () => ({
+            eq: () => ({
+              neq: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }),
+            }),
+          }),
+        };
+      if (table === "order_overviews") {
+        const query = {
+          select: () => query,
+          neq: () => query,
+          eq: (column: string, value: unknown) => {
+            fixture.orderFilters.push(["eq", column, value]);
+            return query;
+          },
+          or: (filter: string) => {
+            fixture.orderFilters.push(["or", filter, null]);
+            return query;
+          },
+          order: () => query,
+          range: () => query,
+          then: (resolve: (result: { data: unknown[]; error: null }) => unknown) =>
+            Promise.resolve(resolve({ data: [], error: null })),
+        };
+        return query;
+      }
       throw new Error(`Unexpected table ${table}`);
     },
     rpc: async (name: string, args: { p_actor_id: string; p_lead_ids?: string[] }) => {
+      if (name === "export_admin_orders")
+        return {
+          data: [
+            {
+              order_number: "LRX-1",
+              order_date: "2026-12-10T05:00:00Z",
+              product_name: "=unsafe()",
+              total: 199,
+              status: "paid",
+              payment_status: "paid",
+              consultation_completed: false,
+              visit_outcome: null,
+              fulfillment_status: null,
+              refunded_amount_cents: 0,
+              refund_status: "failed",
+              refund_failed: true,
+              email: "private@example.test",
+            },
+          ],
+          error: null,
+        };
       if (name === "delete_admin_funnel_leads") {
         if (fixture.deleteError) return { data: null, error: { code: "XX000" } };
         fixture.deleted.push(...args.p_lead_ids!);
-        for (const id of args.p_lead_ids!) fixture.audit.push({ actor_id: args.p_actor_id, action: "delete_leads", object_id: id, result: "success" });
+        for (const id of args.p_lead_ids!)
+          fixture.audit.push({
+            actor_id: args.p_actor_id,
+            action: "delete_leads",
+            object_id: id,
+            result: "success",
+          });
         return { data: args.p_lead_ids!.length, error: null };
+      }
+      if (name === "list_admin_staff" || name === "change_admin_staff_access") {
+        fixture.staffCalls.push({ name, args });
+        return { data: name === "list_admin_staff" ? [] : leadId, error: null };
       }
       throw new Error("Unexpected RPC");
     },
   },
 }));
 vi.mock("./orders.server", () => ({ sweepAbandonedOrders: async () => {} }));
+vi.mock("./stripe-checkout-config.server", () => ({
+  stripeCheckoutMode: () => fixture.stripeMode,
+  stripeWebhookConnection: () => ({
+    mode: fixture.stripeMode,
+    stripe: {},
+    accountId: async () => "acct_sandbox",
+  }),
+}));
+vi.mock("./stripe-order-refunds.server", () => ({
+  refundSandboxOrder: async (account: { mode: string }, input: object) => {
+    fixture.sandboxRefunds.push({ mode: account.mode, ...input });
+    return "succeeded";
+  },
+  closeReviewedSandboxRefund: async (account: { mode: string }, input: object) => {
+    fixture.closedSandboxRefunds.push({ mode: account.mode, ...input });
+    return "closed";
+  },
+}));
 
 // Import the generated server handler exports so tests execute TanStack's validator and handler,
 // rather than the client RPC proxy (which needs a running HTTP server).
@@ -53,6 +179,14 @@ import * as accessFns from "./admin-access.functions.ts?tss-serverfn-split";
 import * as leadFns from "./leads.functions.ts?tss-serverfn-split";
 // @ts-expect-error Vite virtual module.
 import * as priceFns from "./pricing.functions.ts?tss-serverfn-split";
+// @ts-expect-error Vite virtual module.
+import * as orderFns from "./admin-orders.functions.ts?tss-serverfn-split";
+// @ts-expect-error Vite virtual module.
+import * as staffFns from "./admin-staff.functions.ts?tss-serverfn-split";
+// @ts-expect-error Vite virtual module.
+import * as exportFns from "./admin-order-export.functions.ts?tss-serverfn-split";
+// @ts-expect-error Vite virtual module.
+import * as refundFns from "./admin-order-refunds.functions.ts?tss-serverfn-split";
 
 const handlers = {
   getAdminStatus: accessFns.getAdminStatus_createServerFn_handler,
@@ -61,51 +195,117 @@ const handlers = {
   deleteFunnelLeads: leadFns.deleteFunnelLeads_createServerFn_handler,
   adminListPricing: priceFns.adminListPricing_createServerFn_handler,
   adminUpdatePricing: priceFns.adminUpdatePricing_createServerFn_handler,
+  listAdminOrders: orderFns.listAdminOrders_createServerFn_handler,
+  listAdminStaff: staffFns.listAdminStaff_createServerFn_handler,
+  changeAdminStaff: staffFns.changeAdminStaff_createServerFn_handler,
+  exportAdminOrders: exportFns.exportAdminOrders_createServerFn_handler,
+  submitAdminSandboxRefund: refundFns.submitAdminSandboxRefund_createServerFn_handler,
+  closeAdminSandboxRefund: refundFns.closeAdminSandboxRefund_createServerFn_handler,
 };
 
 const payloads: Record<keyof typeof handlers, unknown> = {
-  getAdminStatus: undefined, listFunnelLeads: {}, authorizeLeadExport: undefined, deleteFunnelLeads: { ids: [leadId] },
-  adminListPricing: undefined, adminUpdatePricing: { productId: "1", price: 10 },
+  getAdminStatus: undefined,
+  listFunnelLeads: {},
+  authorizeLeadExport: undefined,
+  deleteFunnelLeads: { ids: [leadId] },
+  adminListPricing: undefined,
+  adminUpdatePricing: { productId: "1", price: 10 },
+  listAdminOrders: { search: "", status: "all", page: 1 },
+  listAdminStaff: undefined,
+  exportAdminOrders: { from: "2026-12-10", through: "2026-12-11", status: "all" },
+  submitAdminSandboxRefund: {
+    orderId: leadId,
+    requestId: "df575303-79ee-42d7-ba08-d43e9b7559a6",
+    amountCents: 250,
+    expectedAvailableCents: 500,
+  },
+  closeAdminSandboxRefund: {
+    orderId: leadId,
+    requestId: "df575303-79ee-42d7-ba08-d43e9b7559a6",
+    reviewedInStripe: true,
+  },
+  changeAdminStaff: {
+    action: "grant",
+    email: "staff@example.test",
+    permissions: {
+      view_orders: true,
+      manage_order_notes: true,
+      export_orders: false,
+      manage_order_refunds: false,
+      view_leads: false,
+      delete_leads: false,
+      view_pricing: false,
+    },
+  },
 };
 
-async function call(name: keyof typeof handlers, data = payloads[name], token = true, oldCookie = false) {
+async function call(
+  name: keyof typeof handlers,
+  data = payloads[name],
+  token = true,
+  oldCookie = false,
+) {
   const headers = new Headers();
   if (token) headers.set("Authorization", "Bearer one.two.three");
   if (oldCookie) headers.set("Cookie", "legacyrx-admin=old; travis-gate=old");
   fixture.header = headers.get("Authorization");
-  return runWithStartContext({ contextAfterGlobalMiddlewares: {}, request: new Request("http://localhost", { headers }) } as never,
-    () => handlers[name]({ data }));
+  return runWithStartContext(
+    {
+      contextAfterGlobalMiddlewares: {},
+      request: new Request("http://localhost", { headers }),
+    } as never,
+    () => handlers[name]({ data }),
+  );
 }
-function outcome(result: { result?: unknown; error?: Error }): any {
+type HandlerOutcome = {
+  state?: string;
+  leads?: unknown[];
+  ok?: boolean;
+  deleted?: number;
+  authenticated?: boolean;
+};
+
+function outcome(result: { result?: unknown; error?: Error }): HandlerOutcome {
   if (result.error) throw result.error;
-  return result.result;
+  return result.result as HandlerOutcome;
 }
 
 beforeEach(() => {
-  fixture.role = { role: "owner", view_leads: false, delete_leads: false, view_pricing: false };
+  fixture.role = { ...none, role: "owner" };
   fixture.aal = "aal2";
   fixture.factors = [{ factor_type: "totp", status: "verified" }];
   fixture.audit.length = 0;
   fixture.deleted.length = 0;
   fixture.deleteError = false;
+  fixture.staffCalls.length = 0;
+  fixture.orderFilters.length = 0;
+  fixture.stripeMode = "live";
+  fixture.sandboxRefunds.length = 0;
+  fixture.closedSandboxRefunds.length = 0;
 });
 
 describe("direct admin server functions", () => {
-  it.each(Object.keys(handlers) as Array<keyof typeof handlers>)("denies guest %s even with old password cookies", async (name) => {
-    const res = await call(name, payloads[name], false, true);
-    if (name === "getAdminStatus") expect(outcome(res).state).toBe("signed_out");
-    else expect(res.error).toBeTruthy();
-    expect(fixture.audit).toEqual([]);
-    expect(fixture.deleted).toEqual([]);
-  });
+  it.each(Object.keys(handlers) as Array<keyof typeof handlers>)(
+    "denies guest %s even with old password cookies",
+    async (name) => {
+      const res = await call(name, payloads[name], false, true);
+      if (name === "getAdminStatus") expect(outcome(res).state).toBe("signed_out");
+      else expect(res.error).toBeTruthy();
+      expect(fixture.audit).toEqual([]);
+      expect(fixture.deleted).toEqual([]);
+    },
+  );
 
-  it.each(Object.keys(handlers) as Array<keyof typeof handlers>)("denies patient %s", async (name) => {
-    fixture.role = null;
-    const res = await call(name);
-    if (name === "getAdminStatus") expect(outcome(res).state).toBe("forbidden");
-    else expect(res.error).toBeTruthy();
-    expect(fixture.audit.at(-1)?.result).toBe("denied");
-  });
+  it.each(Object.keys(handlers) as Array<keyof typeof handlers>)(
+    "denies patient %s",
+    async (name) => {
+      fixture.role = null;
+      const res = await call(name);
+      if (name === "getAdminStatus") expect(outcome(res).state).toBe("forbidden");
+      else expect(res.error).toBeTruthy();
+      expect(fixture.audit.at(-1)?.result).toBe("denied");
+    },
+  );
 
   it("checks staff permissions separately for reads, deletion, and pricing", async () => {
     fixture.role = { ...none, view_leads: true };
@@ -124,16 +324,146 @@ describe("direct admin server functions", () => {
   it("allows owner with TOTP, then denies the next request after role revocation", async () => {
     expect(outcome(await call("getAdminStatus")).state).toBe("ready");
     expect(outcome(await call("deleteFunnelLeads")).deleted).toBe(1);
-    expect(fixture.audit.find((entry) => entry.action === "delete_leads" && entry.result === "success")?.object_id).toBe(leadId);
+    expect(
+      fixture.audit.find((entry) => entry.action === "delete_leads" && entry.result === "success")
+        ?.object_id,
+    ).toBe(leadId);
     fixture.role = null;
     expect((await call("deleteFunnelLeads")).error).toBeTruthy();
     expect(fixture.deleted).toEqual([leadId]);
   });
 
+  it("keeps staff assignment checks separate from viewing orders", async () => {
+    fixture.role = { ...none, view_orders: true };
+    expect(outcome(await call("listAdminOrders"))).toEqual({
+      orders: [],
+      hasNextPage: false,
+      sandboxAvailable: false,
+    });
+    expect((await call("listAdminStaff")).error).toBeTruthy();
+    expect((await call("changeAdminStaff")).error).toBeTruthy();
+    expect(fixture.staffCalls).toEqual([]);
+  });
+
+  it("filters paid orders with unconfirmed intake using the existing order permission", async () => {
+    const data = { search: "", status: "paid_intake_unconfirmed", page: 1 };
+    fixture.role = { ...none, view_orders: false };
+    expect((await call("listAdminOrders", data)).error).toBeTruthy();
+    expect(fixture.orderFilters).toEqual([]);
+
+    fixture.role = { ...none, view_orders: true };
+    outcome(await call("listAdminOrders", data));
+    expect(fixture.orderFilters).toEqual([
+      ["eq", "environment", "stripe_live"],
+      ["eq", "status", "paid"],
+      ["eq", "payment_status", "paid"],
+      ["eq", "intake_submitted", false],
+      ["eq", "consultation_completed", false],
+      ["eq", "prescription_written", false],
+      ["eq", "cancellation_requested", false],
+      ["or", "refund_status.is.null,refund_status.neq.pending", null],
+    ]);
+  });
+
+  it("requires the export permission and produces an allowlisted spreadsheet-safe CSV", async () => {
+    fixture.role = { ...none, view_orders: true };
+    expect((await call("exportAdminOrders")).error).toBeTruthy();
+    fixture.role = { ...none, view_orders: true, export_orders: true };
+    const response = await call("exportAdminOrders");
+    expect(response.error).toBeUndefined();
+    expect(response.result).toContain('"\'=unsafe()"');
+    expect(response.result).toContain('"Refund attempt failed"');
+    expect(response.result).toContain('"Yes"');
+    expect(response.result).not.toContain("private@example.test");
+    expect(fixture.audit.at(-1)).toMatchObject({ action: "export_orders", result: "success" });
+  });
+
+  it("requires Sandbox refund permission and rejects a live Stripe connection", async () => {
+    fixture.role = { ...none, view_orders: true };
+    fixture.stripeMode = "test";
+    expect((await call("submitAdminSandboxRefund")).error).toBeTruthy();
+    fixture.role.manage_order_refunds = true;
+    fixture.stripeMode = "live";
+    expect((await call("submitAdminSandboxRefund")).error).toBeTruthy();
+    expect(fixture.sandboxRefunds).toEqual([]);
+    fixture.stripeMode = "test";
+    expect((await call("submitAdminSandboxRefund")).result).toBe("succeeded");
+    expect(fixture.sandboxRefunds).toEqual([
+      {
+        ...(payloads.submitAdminSandboxRefund as object),
+        actorId,
+        mode: "test",
+      },
+    ]);
+  });
+
+  it("closes only reviewed Sandbox requests with the authenticated actor", async () => {
+    const action = "closeAdminSandboxRefund";
+    const payload = payloads[action] as { orderId: string; requestId: string };
+    fixture.role = { ...none, view_orders: true };
+    fixture.stripeMode = "test";
+    expect((await call(action)).error).toBeTruthy();
+    fixture.role.manage_order_refunds = true;
+    expect((await call(action, { ...payload, reviewedInStripe: false })).error).toBeTruthy();
+    fixture.stripeMode = "live";
+    expect((await call(action)).error).toBeTruthy();
+    expect(fixture.closedSandboxRefunds).toEqual([]);
+
+    fixture.stripeMode = "test";
+    expect((await call(action, { ...payload, actorId: leadId })).result).toBe("closed");
+    expect(fixture.closedSandboxRefunds).toEqual([
+      { orderId: leadId, requestId: payload.requestId, actorId, mode: "test" },
+    ]);
+  });
+
+  it("passes owner grants to the audited RPC and rejects incompatible permissions", async () => {
+    await call("changeAdminStaff", {
+      action: "grant",
+      email: "staff@example.test",
+      permissions: {
+        view_orders: false,
+        manage_order_notes: true,
+        export_orders: true,
+        manage_order_refunds: false,
+        view_leads: false,
+        delete_leads: false,
+        view_pricing: false,
+      },
+    });
+    expect(fixture.audit.at(-1)?.result).toBe("validation_error");
+    expect(fixture.staffCalls).toEqual([]);
+    outcome(await call("changeAdminStaff"));
+    expect(fixture.staffCalls).toEqual([
+      {
+        name: "change_admin_staff_access",
+        args: {
+          p_actor_id: actorId,
+          p_action: "grant",
+          p_email: "staff@example.test",
+          p_staff_id: null,
+          p_version: null,
+          p_view_orders: true,
+          p_manage_order_notes: true,
+          p_export_orders: false,
+          p_manage_order_refunds: false,
+          p_view_leads: false,
+          p_delete_leads: false,
+          p_view_pricing: false,
+        },
+      },
+    ]);
+  });
+
   it("records every deleted lead UUID and logs an RPC failure without a deletion", async () => {
     const secondLeadId = "00000000-0000-0000-0000-000000000004";
-    expect(outcome(await call("deleteFunnelLeads", { ids: [leadId, secondLeadId] })).deleted).toBe(2);
-    expect(fixture.audit.filter((entry) => entry.action === "delete_leads" && entry.result === "success").map((entry) => entry.object_id)).toEqual([leadId, secondLeadId]);
+    expect(outcome(await call("deleteFunnelLeads", { ids: [leadId, secondLeadId] })).deleted).toBe(
+      2,
+    );
+    expect(
+      fixture.audit
+        .filter((entry) => entry.action === "delete_leads" && entry.result === "success")
+        .map((entry) => entry.object_id),
+    ).toEqual([leadId, secondLeadId]);
     fixture.deleteError = true;
     expect((await call("deleteFunnelLeads")).error).toBeTruthy();
     expect(fixture.audit.at(-1)?.result).toBe("failure");
@@ -162,7 +492,8 @@ describe("direct admin server functions", () => {
       ["listFunnelLeads", { t: "bad-token-like-input" }],
       ["deleteFunnelLeads", { ids: ["patient@example.test"] }],
       ["adminUpdatePricing", { productId: "not-an-id", price: -1 }],
-    ] as const) expect((await call(name, data)).error).toBeTruthy();
+    ] as const)
+      expect((await call(name, data)).error).toBeTruthy();
     expect(fixture.audit.filter((entry) => entry.result === "validation_error")).toHaveLength(3);
     expect(JSON.stringify(fixture.audit)).not.toMatch(/patient@example|bad-token-like-input/);
     expect(fixture.deleted).toEqual([]);

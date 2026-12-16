@@ -1,20 +1,13 @@
 import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { format } from "date-fns";
 import type { DateRange } from "react-day-picker";
 import { Calendar } from "@/components/ui/calendar";
-import {
-  authorizeLeadExport,
-  deleteFunnelLeads,
-  listFunnelLeads,
-} from "../lib/leads.functions";
-import { getAdminStatus } from "../lib/admin-access.functions";
-import { AdminGate } from "../components/AdminGate";
-import { supabase } from "@/integrations/supabase/client";
-import { ABANDONED_STAGES, STAGE_LABELS, type LeadRow } from "../lib/leads-types";
+import { authorizeLeadExport, deleteFunnelLeads, listFunnelLeads } from "@/lib/leads.functions";
+import { ABANDONED_STAGES, STAGE_LABELS, type LeadRow } from "@/lib/leads-types";
 
-export const Route = createFileRoute("/travis")({
+export const Route = createFileRoute("/admin/leads")({
   head: () => ({
     meta: [
       { title: "Funnel Leads - LegacyRX" },
@@ -23,16 +16,12 @@ export const Route = createFileRoute("/travis")({
     ],
   }),
   ssr: false,
-  loader: async () => {
-    const status = await getAdminStatus();
-    if (status.state !== "ready" || !status.permissions?.view_leads) return { status, leads: [] as LeadRow[] };
-    const result = await listFunnelLeads();
-    return { status, leads: result.leads };
-  },
+  loader: ({ context: { admin } }) =>
+    admin.state === "ready" && admin.permissions?.view_leads ? listFunnelLeads() : null,
   errorComponent: () => (
     <div style={{ padding: 40, textAlign: "center" }}>Something went wrong loading leads.</div>
   ),
-  component: TravisPage,
+  component: LeadsPage,
 });
 
 type Preset =
@@ -212,20 +201,16 @@ function Badge({
   );
 }
 
-function TravisPage() {
+function LeadsPage() {
+  const { admin } = Route.useRouteContext();
   const data = Route.useLoaderData();
-  // Stop Microsoft Clarity recording on this private dashboard.
-  useEffect(() => {
-    const w = window as unknown as { clarity?: (cmd: string) => void };
-    try {
-      w.clarity?.("stop");
-    } catch {
-      /* noop */
-    }
-  }, []);
-  if (data.status.state !== "ready") return <AdminGate status={data.status} />;
-  if (!data.status.permissions?.view_leads) return <div className="lx-card" style={{ maxWidth: 440, margin: "60px auto" }}>Lead access is not assigned to this account.</div>;
-  return <LeadsDashboard leads={data.leads} canDelete={data.status.permissions.delete_leads} />;
+  if (!data) return <p>Lead access is not assigned to this account.</p>;
+  return (
+    <>
+      <h1 className="text-2xl font-semibold">Leads</h1>
+      <LeadsDashboard leads={data.leads} canDelete={admin.permissions?.delete_leads === true} />
+    </>
+  );
 }
 
 const EST_TZ = "America/New_York";
@@ -237,7 +222,13 @@ function fmt(dt: string) {
   return `${date}, ${time}`;
 }
 
-function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; canDelete: boolean }) {
+function LeadsDashboard({
+  leads: initialLeads,
+  canDelete,
+}: {
+  leads: LeadRow[];
+  canDelete: boolean;
+}) {
   const router = useRouter();
   const removeLeads = useServerFn(deleteFunnelLeads);
   const fetchLeads = useServerFn(listFunnelLeads);
@@ -312,8 +303,6 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
     });
   }, [leads, preset, custom, search, abandonedOnly, salesOnly]);
 
-
-
   const salesRows = useMemo(() => rows.filter((r) => r.order_number), [rows]);
   const salesCount = salesRows.length;
   const salesValue = useMemo(
@@ -376,7 +365,8 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
 
   const pendingLabel = pendingRange?.from
     ? `${format(pendingRange.from, "dd/MM/yyyy")}${
-        pendingRange.to && startOfDay(pendingRange.to).getTime() !== startOfDay(pendingRange.from).getTime()
+        pendingRange.to &&
+        startOfDay(pendingRange.to).getTime() !== startOfDay(pendingRange.from).getTime()
           ? ` - ${format(pendingRange.to, "dd/MM/yyyy")}`
           : ""
       }`
@@ -449,11 +439,6 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
     URL.revokeObjectURL(url);
   }
 
-  async function handleLock() {
-    await supabase.auth.signOut();
-    await router.invalidate();
-  }
-
   const th: React.CSSProperties = {
     textAlign: "left",
     padding: "12px 14px",
@@ -489,7 +474,15 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
             </span>
           )}
         </strong>
-        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", position: "relative" }}>
+        <div
+          style={{
+            display: "flex",
+            gap: 10,
+            alignItems: "center",
+            flexWrap: "wrap",
+            position: "relative",
+          }}
+        >
           <input
             aria-label="Search leads by name or email"
             placeholder="Search name or email"
@@ -501,7 +494,10 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
             type="button"
             className={salesOnly ? "btn btn-primary" : "btn btn-ghost"}
             aria-pressed={salesOnly}
-            onClick={() => { setSalesOnly((v) => !v); setAbandonedOnly(false); }}
+            onClick={() => {
+              setSalesOnly((v) => !v);
+              setAbandonedOnly(false);
+            }}
           >
             Sales only
           </button>
@@ -509,13 +505,19 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
             type="button"
             className={abandonedOnly ? "btn btn-primary" : "btn btn-ghost"}
             aria-pressed={abandonedOnly}
-            onClick={() => { setAbandonedOnly((v) => !v); setSalesOnly(false); }}
+            onClick={() => {
+              setAbandonedOnly((v) => !v);
+              setSalesOnly(false);
+            }}
           >
             Abandoned checkout
           </button>
 
-          <button type="button" className="btn btn-ghost" onClick={() => (pickerOpen ? setPickerOpen(false) : openPicker())}>
-
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => (pickerOpen ? setPickerOpen(false) : openPicker())}
+          >
             Range: {rangeLabel}
           </button>
           <button type="button" className="btn btn-ghost" onClick={() => void exportCsv()}>
@@ -523,9 +525,6 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
           </button>
           <button type="button" className="btn btn-ghost" onClick={refresh} disabled={refreshing}>
             {refreshing ? "Refreshing..." : "Refresh"}
-          </button>
-          <button type="button" className="btn btn-ghost" onClick={handleLock}>
-            Lock
           </button>
 
           {pickerOpen && (
@@ -551,7 +550,14 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
                     overflow: "auto",
                   }}
                 >
-                  <div style={{ fontWeight: 600, marginBottom: 8, fontSize: ".85rem", color: "#64748b" }}>
+                  <div
+                    style={{
+                      fontWeight: 600,
+                      marginBottom: 8,
+                      fontSize: ".85rem",
+                      color: "#64748b",
+                    }}
+                  >
                     Presets
                   </div>
                   <div style={{ display: "grid", gap: 2 }}>
@@ -611,7 +617,11 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
                   {pendingLabel}
                 </span>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <button type="button" className="btn btn-ghost" onClick={() => setPickerOpen(false)}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setPickerOpen(false)}
+                  >
                     Cancel
                   </button>
                   <button type="button" className="btn btn-primary" onClick={applyPicker}>
@@ -624,10 +634,15 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
         </div>
       </div>
 
-      {exportError && <p role="alert" style={{ color: "#b3261e" }}>{exportError}</p>}
+      {exportError && (
+        <p role="alert" style={{ color: "#b3261e" }}>
+          {exportError}
+        </p>
+      )}
 
       <p className="lx-muted" style={{ fontSize: ".85rem", margin: "10px 0 16px" }}>
-        Leads are saved as soon as someone starts typing. Those who never completed step 1 show "Unregistered".
+        Leads are saved as soon as someone starts typing. Those who never completed step 1 show
+        "Unregistered".
       </p>
 
       {canDelete && selectedVisible.length > 0 && (
@@ -671,16 +686,36 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
                   style={{ width: 16, height: 16 }}
                 />
               </th>
-              <th scope="col" style={th}>Received (EST)</th>
-              <th scope="col" style={th}>Name</th>
-              <th scope="col" style={th}>Email</th>
-              <th scope="col" style={th}>Phone</th>
-              <th scope="col" style={th}>State</th>
-              <th scope="col" style={th}>18+</th>
-              <th scope="col" style={th}>On GLP-1</th>
-              <th scope="col" style={th}>Dropped off at</th>
-              <th scope="col" style={th}>Order</th>
-              <th scope="col" style={th}>Consents</th>
+              <th scope="col" style={th}>
+                Received (EST)
+              </th>
+              <th scope="col" style={th}>
+                Name
+              </th>
+              <th scope="col" style={th}>
+                Email
+              </th>
+              <th scope="col" style={th}>
+                Phone
+              </th>
+              <th scope="col" style={th}>
+                State
+              </th>
+              <th scope="col" style={th}>
+                18+
+              </th>
+              <th scope="col" style={th}>
+                On GLP-1
+              </th>
+              <th scope="col" style={th}>
+                Dropped off at
+              </th>
+              <th scope="col" style={th}>
+                Order
+              </th>
+              <th scope="col" style={th}>
+                Consents
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -741,9 +776,9 @@ function LeadsDashboard({ leads: initialLeads, canDelete }: { leads: LeadRow[]; 
                     {l.email_consent && <Badge>Email</Badge>}
                     {l.sms_transactional_consent && <Badge>SMS Tx</Badge>}
                     {l.sms_marketing_consent && <Badge>SMS Mkt</Badge>}
-                    {!l.email_consent && !l.sms_transactional_consent && !l.sms_marketing_consent && (
-                      <span className="lx-muted">-</span>
-                    )}
+                    {!l.email_consent &&
+                      !l.sms_transactional_consent &&
+                      !l.sms_marketing_consent && <span className="lx-muted">-</span>}
                   </div>
                 </td>
               </tr>

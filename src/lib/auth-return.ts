@@ -1,4 +1,5 @@
 import { isMedKey, type MedKey } from "./legacyrx-data";
+import { isAdminSectionPath, type AdminSectionPath } from "./admin-navigation";
 
 const KEY = "legacyrx:auth-return";
 const PENDING_KEY = "legacyrx:auth-return-pending";
@@ -6,7 +7,7 @@ const MAX_PENDING_MS = 10 * 60 * 1000;
 
 export type AuthReturnRoute =
   | "/admin"
-  | "/travis"
+  | AdminSectionPath
   | "/account"
   | `/checkout/${MedKey}`
   | `/checkout/result?order=${string}`;
@@ -20,7 +21,7 @@ export function allowedAuthReturn(value: string | null): AuthReturnRoute {
   if (med && isMedKey(med)) return `/checkout/${med}`;
   const order = value?.match(/^\/checkout\/result\?order=([0-9a-f-]{36})$/i)?.[1];
   if (order) return `/checkout/result?order=${order}`;
-  return value === "/admin" || value === "/travis" ? value : "/account";
+  return value === "/admin" || isAdminSectionPath(value) ? value : "/account";
 }
 
 /** A plain /auth visit discards an abandoned intent; an Auth callback keeps it. */

@@ -78,18 +78,42 @@ export const readCheckout = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
   .validator(orderInput)
   .handler(async ({ data, context }) => {
-    const { loadCheckoutForViewer } = await import("./stripe-order-checkout.server");
+    const { loadCheckoutForViewer, loadStripeCheckoutProgress } =
+      await import("./stripe-order-checkout.server");
     const payment = await loadCheckoutForViewer(data.orderId, context.mode, context.viewer);
+    const progress =
+      payment.payment_status === "paid" || payment.payment_status === "refunded"
+        ? await loadStripeCheckoutProgress(payment.order_id, context.mode)
+        : null;
+    const paymentStatus = progress?.payment_status ?? payment.payment_status;
+    const refundStatus = progress?.refund_status ?? null;
+    const refundedAmountCents = progress?.refunded_amount_cents ?? 0;
+    const cancellationRequested = progress?.cancellation_requested ?? false;
+    const fullRefundInProgress = payment.refund_requested_at && payment.refund_status !== "failed";
+    const sandboxFullRefundAvailable =
+      context.mode === "test" &&
+      paymentStatus === "paid" &&
+      refundedAmountCents === 0 &&
+      (refundStatus === null || (refundStatus === "pending" && Boolean(fullRefundInProgress)));
     return {
       mode: context.mode,
       status:
-        payment.payment_status === "pending"
+        paymentStatus === "pending"
           ? "pending_payment"
-          : payment.payment_status === "expired"
+          : paymentStatus === "expired"
             ? "abandoned"
-            : payment.payment_status,
+            : paymentStatus,
       orderNumber: payment.order_number,
-      refundStatus: payment.refund_status ?? (payment.refund_requested_at ? "pending" : null),
+      refundStatus,
+      refundedAmountCents,
+      refundFailed: progress?.refund_failed ?? false,
+      cancellationRequested,
+      canContinueIntake:
+        paymentStatus === "paid" &&
+        !payment.refund_requested_at &&
+        !cancellationRequested &&
+        refundStatus !== "pending",
+      sandboxFullRefundAvailable,
     };
   });
 
@@ -114,7 +138,8 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
   .validator(orderInput)
   .handler(async ({ data, context }) => {
-    const { loadCheckoutForViewer } = await import("./stripe-order-checkout.server");
+    const { loadCheckoutForViewer, loadStripeCheckoutProgress } =
+      await import("./stripe-order-checkout.server");
     const { AssessmentRequired, belugaCheckoutIntake } = await import("./beluga-checkout.server");
     const { continueBelugaOrderVisit } = await import("./beluga-visits.server");
     const { mode, viewer } = context;
@@ -131,6 +156,13 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
       throw new Error("The form is unavailable for this order.");
 
     try {
+      const progress = await loadStripeCheckoutProgress(payment.order_id, mode);
+      if (progress.cancellation_requested) {
+        return { state: "cancellation_requested" as const };
+      }
+      if (progress.payment_status !== "paid" || progress.refund_status === "pending") {
+        return { state: "review" as const };
+      }
       const visit = await continueBelugaOrderVisit(payment.order_id, mode, () =>
         belugaCheckoutIntake(mode, medication, plan, email),
       );
@@ -157,7 +189,7 @@ export const requestSandboxRefund = createServerFn({ method: "POST" })
     const { refundStripeOrder } = await import("./stripe-order-refunds.server");
     const payment = await loadCheckoutForViewer(data.orderId, context.mode, context.viewer);
     try {
-      await refundStripeOrder(await activeStripeCheckout(context.mode), payment);
+      await refundStripeOrder(await activeStripeCheckout(context.mode), payment.order_id);
     } catch {
       throw new Error("Could not confirm the refund. Check the same order again.");
     }

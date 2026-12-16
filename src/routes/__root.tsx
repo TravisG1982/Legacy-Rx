@@ -27,7 +27,6 @@ const CHROMELESS_PATHS = new Set([
   "/lander-2",
   "/deal-of-the-day",
   "/weekend-sale",
-  "/travis",
 ]);
 const siteUrl = (import.meta.env.VITE_SITE_URL || "https://legacyrx.net").replace(/\/$/, "");
 
@@ -137,7 +136,8 @@ function RootComponent() {
   const { queryClient } = Route.useRouteContext();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const isFunnel = FUNNEL_PATHS.has(pathname);
-  const isChromeless = CHROMELESS_PATHS.has(pathname);
+  const isChromeless =
+    CHROMELESS_PATHS.has(pathname) || pathname === "/admin" || pathname.startsWith("/admin/");
 
   // Wipe the old cross-visit promo storage: no discount applies by default.
   useEffect(() => {
@@ -152,10 +152,16 @@ function RootComponent() {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <a className="skip-link" href="#main-content">Skip to main content</a>
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
       {!isFunnel && !isChromeless && <TrustBar />}
       {!isFunnel && !isChromeless && <Header />}
-      <main id="main-content" tabIndex={-1} style={isFunnel ? { background: "#f7f5f1", minHeight: "100vh" } : undefined}>
+      <main
+        id="main-content"
+        tabIndex={-1}
+        style={isFunnel ? { background: "#f7f5f1", minHeight: "100vh" } : undefined}
+      >
         <Outlet />
       </main>
       {!isFunnel && !isChromeless && <Footer />}

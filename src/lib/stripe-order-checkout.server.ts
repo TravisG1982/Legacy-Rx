@@ -27,6 +27,19 @@ export async function loadStripeOrderPayment(orderId: string, mode: StripeMode, 
 
 export type StripeOrderPayment = Awaited<ReturnType<typeof loadStripeOrderPayment>>;
 
+export async function loadStripeCheckoutProgress(orderId: string, mode: StripeMode) {
+  const { data, error } = await supabaseAdmin
+    .from("order_overviews")
+    .select(
+      "payment_status,refund_status,refunded_amount_cents,refund_failed,cancellation_requested",
+    )
+    .eq("id", orderId)
+    .eq("environment", `stripe_${mode}`)
+    .single();
+  if (error || !data?.payment_status) throw new Error("Order status is unavailable.");
+  return data;
+}
+
 export async function loadCheckoutForViewer(
   orderId: string,
   mode: StripeMode,

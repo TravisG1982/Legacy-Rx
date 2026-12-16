@@ -53,6 +53,8 @@ beforeAll(async () => {
   db = new PGlite();
   await db.exec(`
     create role anon; create role authenticated; create role service_role bypassrls;
+    create schema auth;
+    create table auth.users (id uuid primary key, email text, email_confirmed_at timestamptz, raw_user_meta_data jsonb);
     create function public.set_updated_at() returns trigger language plpgsql as $$
     begin new.updated_at = now(); return new; end $$;
   `);
@@ -60,12 +62,18 @@ beforeAll(async () => {
     "20261016091748_create_orders.sql",
     "20261016091800_add_order_fulfillment_fields.sql",
     "20261016091809_add_subscriptions_coupons_accounts.sql",
+    "20261023120000_admin_roles_and_audit.sql",
     "20261117120000_beluga_webhook_receiver.sql",
     "20261215120000_create_stripe_order_checkout.sql",
+    "20261215130000_admin_order_views_and_staff.sql",
+    "20261215140000_prepare_checkout_intake_reminders.sql",
+    "20261215150000_record_stripe_order_refunds.sql",
+    "20261215160000_admin_order_notes_and_export.sql",
+    "20261215170000_admin_order_summary_and_sandbox_refunds.sql",
   ]) {
     await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
   }
-});
+}, 30_000);
 afterAll(async () => {
   await db?.close();
 });
@@ -157,6 +165,506 @@ it("restricts direct writes and reads to the service role", async () => {
       /permission denied/i,
     );
     await expect(reserve("blocked")).rejects.toThrow(/permission denied/i);
+  } finally {
+    await db.exec("reset role");
+  }
+});
+
+it("records multiple partial refunds once and preserves the paid state until fully refunded", async () => {
+  const order = await reserve("two-partial-refunds", "live");
+  await apply(order, { mode: "live" });
+  const save = (id: string, amount: number, status: string) =>
+    db.query("select save_stripe_order_refund($1,$2,'live',$3,$4,'usd',$5,$6)", [
+      order,
+      ACCOUNT,
+      "pi_" + order,
+      amount,
+      id,
+      status,
+    ]);
+  const summary = async () =>
+    (
+      await db.query(
+        "select payment_status, refund_status, refund_failed, refunded_amount_cents from order_overviews where id=$1",
+        [order],
+      )
+    ).rows[0];
+
+  await save("re_partial_first", 8000, "succeeded");
+  await save("re_partial_first", 8000, "pending");
+  expect(await summary()).toEqual({
+    payment_status: "paid",
+    refund_status: "succeeded",
+    refund_failed: false,
+    refunded_amount_cents: 8000,
+  });
+  await expect(
+    db.query("select claim_stripe_order_refund($1,$2,'live')", [order, ACCOUNT]),
+  ).rejects.toThrow();
+  await expect(save("re_too_large", 11901, "pending")).rejects.toThrow();
+  await expect(save("re_partial_first", 7999, "succeeded")).rejects.toThrow();
+  await save("re_partial_failed", 11900, "failed");
+  expect(await summary()).toEqual({
+    payment_status: "paid",
+    refund_status: "succeeded",
+    refund_failed: true,
+    refunded_amount_cents: 8000,
+  });
+  await db.query("update orders set created_at = '2026-10-01T04:00:00Z' where id = $1", [order]);
+  const exported = await db.query(
+    "select export_admin_orders('2026-10-01','2026-10-01','paid') as orders",
+  );
+  expect(exported.rows).toMatchObject([
+    { orders: [{ refund_status: "succeeded", refund_failed: true, refunded_amount_cents: 8000 }] },
+  ]);
+  await save("re_partial_second", 11900, "pending");
+  expect(await summary()).toMatchObject({ payment_status: "paid", refunded_amount_cents: 8000 });
+  await save("re_partial_second", 11900, "succeeded");
+  expect(await summary()).toMatchObject({
+    payment_status: "refunded",
+    refunded_amount_cents: 19900,
+  });
+});
+
+it("keeps notes internal, audits one retried write, and exports only matching safe data", async () => {
+  const order = await reserve("order-operations-export", "live");
+  const sandbox = await reserve("order-operations-sandbox", "test");
+  await apply(order, { mode: "live" });
+  await db.query("update orders set created_at = '2026-12-10T05:00:00Z' where id in ($1,$2)", [
+    order,
+    sandbox,
+  ]);
+  await db.query(
+    "insert into auth.users(id,email,email_confirmed_at,raw_user_meta_data) values ($1,'operator@example.test',now(),'{\"full_name\":\"Support Operator\"}')",
+    [USER],
+  );
+  await db.query("insert into admin_roles(user_id,role,view_orders) values ($1,'staff',true)", [
+    USER,
+  ]);
+  const noteId = "9cb7ebd6-c5de-4df0-acba-42cda6c33680";
+  const write = () =>
+    db.query("select add_admin_order_note($1,$2,$3,$4)", [USER, order, noteId, "Checked delivery"]);
+  await expect(write()).rejects.toThrow("order notes access required");
+  await db.query("update admin_roles set manage_order_notes=true where user_id=$1", [USER]);
+  await write();
+  await write();
+  expect((await db.query("select author_name, body from admin_order_notes")).rows).toEqual([
+    { author_name: "Support Operator", body: "Checked delivery" },
+  ]);
+  expect(
+    (await db.query("select action from admin_audit_log where object_id=$1", [order])).rows,
+  ).toEqual([{ action: "add_order_note" }]);
+  const result = (
+    await db.query<{ exported: Record<string, unknown>[] }>(
+      "select export_admin_orders('2026-12-10','2026-12-10','paid') as exported",
+    )
+  ).rows[0]!.exported;
+  expect(result).toHaveLength(1);
+  expect(result[0]).toMatchObject({
+    order_number: "LRX-" + order,
+    payment_status: "paid",
+    refunded_amount_cents: 0,
+  });
+  expect(result[0]).not.toHaveProperty("email");
+  expect(JSON.stringify(result)).not.toContain("Checked delivery");
+  await db.exec("set role authenticated");
+  try {
+    await expect(db.query("select * from admin_order_notes")).rejects.toThrow(/permission denied/i);
+    await expect(
+      db.query("select export_admin_orders('2026-12-10','2026-12-10','all')"),
+    ).rejects.toThrow(/permission denied/i);
+  } finally {
+    await db.exec("reset role");
+  }
+});
+
+it("reserves a Sandbox refund once, checks the balance, and accepts a matching provider receipt", async () => {
+  const order = await reserve("admin-sandbox-refund");
+  await apply(order);
+  const firstId = "aae50c91-57ba-4c5c-9e53-2b2bdc421a42";
+  const secondId = "3bf80d39-feb6-4ea6-b36c-8e44daf5a3f1";
+  const claim = (id: string, amount: number, expected: number, target = order) =>
+    db.query("select claim_admin_sandbox_refund($1,$2,$3,$4,$5,$6)", [
+      USER,
+      target,
+      ACCOUNT,
+      id,
+      amount,
+      expected,
+    ]);
+  const receive = (id: string, amount: number, providerId: string, status = "succeeded") =>
+    db.query("select save_admin_sandbox_refund($1,$2,$3,$4,$5,'usd',$6,$7)", [
+      id,
+      order,
+      ACCOUNT,
+      "pi_" + order,
+      amount,
+      providerId,
+      status,
+    ]);
+  const refundProgress = async () =>
+    (
+      await db.query(
+        "select refund_status, refunded_amount_cents from order_overviews where id = $1",
+        [order],
+      )
+    ).rows[0];
+  await expect(claim(firstId, 500, 19900)).rejects.toThrow(/permission/i);
+  await db.query("update admin_roles set manage_order_refunds=true where user_id=$1", [USER]);
+  const liveOrder = await reserve("admin-never-refund-live", "live");
+  await apply(liveOrder, { mode: "live" });
+  await expect(claim(firstId, 500, 19900, liveOrder)).rejects.toThrow(/unavailable/i);
+  await claim(firstId, 500, 19900);
+  await claim(firstId, 500, 19900);
+  expect(await refundProgress()).toEqual({ refund_status: "pending", refunded_amount_cents: 0 });
+  await expect(claim(firstId, 501, 19900)).rejects.toThrow(/match/i);
+  await expect(claim(secondId, 19400, 19900)).rejects.toThrow(/balance/i);
+  await expect(
+    db.query("select claim_stripe_order_refund($1,$2,'test')", [order, ACCOUNT]),
+  ).rejects.toThrow();
+  await expect(receive(firstId, 501, "re_manual_partial")).rejects.toThrow(/match/i);
+  await receive(firstId, 500, "re_manual_partial");
+  await receive(firstId, 500, "re_manual_partial", "pending");
+  expect(await refundProgress()).toEqual({
+    refund_status: "succeeded",
+    refunded_amount_cents: 500,
+  });
+  await expect(claim(secondId, 19400, 19900)).rejects.toThrow(/balance/i);
+  await claim(secondId, 19400, 19400);
+  await receive(secondId, 19400, "re_manual_balance");
+  expect(
+    (
+      await db.query(
+        "select payment_status, refunded_amount_cents from order_overviews where id=$1",
+        [order],
+      )
+    ).rows,
+  ).toEqual([{ payment_status: "refunded", refunded_amount_cents: 19900 }]);
+  expect(
+    (await db.query("select action from admin_audit_log where object_id=$1", [order])).rows,
+  ).toEqual([{ action: "request_sandbox_refund" }, { action: "request_sandbox_refund" }]);
+});
+
+it("closes a reviewed Sandbox reservation after 24 hours and accepts a late provider receipt", async () => {
+  const order = await reserve("close-admin-sandbox-refund");
+  await apply(order);
+  const reviewer = "040de9bc-b7ae-4e48-890c-15b217cddca4";
+  await db.query("insert into auth.users(id,email,email_confirmed_at) values ($1,$2,now())", [
+    reviewer,
+    "sandbox-reviewer@example.test",
+  ]);
+  await db.query(
+    "insert into admin_roles(user_id,role,view_orders,manage_order_refunds) values ($1,'staff',true,true)",
+    [reviewer],
+  );
+  const request = "16cfb0a8-97fc-4e3d-861c-69a3447f9a84";
+  const replacement = "53bb9787-a350-4e72-8dff-696f39371984";
+  const claim = (id: string, amount: number) =>
+    db.query("select claim_admin_sandbox_refund($1,$2,$3,$4,$5,19900)", [
+      reviewer,
+      order,
+      ACCOUNT,
+      id,
+      amount,
+    ]);
+  const close = (actor = reviewer, account = ACCOUNT) =>
+    db.query("select close_admin_sandbox_refund($1,$2,$3,$4)", [actor, order, account, request]);
+  const details = async () =>
+    (await db.query("select admin_sandbox_refund_payment($1,$2) as payment", [order, ACCOUNT]))
+      .rows[0];
+
+  await claim(request, 500);
+  expect(await details()).toMatchObject({ payment: { active: { id: request, canClose: false } } });
+  await expect(close()).rejects.toThrow(/eligible/i);
+  await db.query(
+    "update stripe_admin_refund_requests set created_at = now() - interval '25 hours' where id = $1",
+    [request],
+  );
+  expect(await details()).toMatchObject({ payment: { active: { id: request, canClose: true } } });
+  await expect(close(replacement)).rejects.toThrow(/permission/i);
+  await expect(close(reviewer, "acct_different")).rejects.toThrow(/unavailable/i);
+  await db.exec("set role authenticated");
+  try {
+    await expect(close()).rejects.toThrow(/permission denied/i);
+  } finally {
+    await db.exec("reset role");
+  }
+  await close();
+  await close();
+  expect(await details()).toEqual({
+    payment: { availableCents: 19900, active: null, paymentIntent: "pi_" + order },
+  });
+  await expect(claim(request, 500)).rejects.toThrow(/closed/i);
+  await claim(replacement, 1000);
+  await db.query(
+    "select save_admin_sandbox_refund($1,$2,$3,$4,500,'usd','re_late_sandbox','succeeded')",
+    [request, order, ACCOUNT, "pi_" + order],
+  );
+  await expect(close()).rejects.toThrow(/eligible/i);
+  expect(await details()).toMatchObject({
+    payment: { availableCents: 19400, active: { id: replacement } },
+  });
+  expect(
+    (
+      await db.query(
+        "select refund_status, refunded_amount_cents from order_overviews where id=$1",
+        [order],
+      )
+    ).rows,
+  ).toEqual([{ refund_status: "pending", refunded_amount_cents: 500 }]);
+  expect(
+    (
+      await db.query("select actor_id from admin_audit_log where object_id=$1 and action=$2", [
+        order,
+        "close_sandbox_refund_request",
+      ])
+    ).rows,
+  ).toEqual([{ actor_id: reviewer }]);
+});
+
+it("records a full Sandbox refund and reports only live activity on the Eastern calendar", async () => {
+  const sandbox = await reserve("admin-direct-full");
+  const live = await reserve("summary-live", "live");
+  await apply(sandbox);
+  await apply(live, { mode: "live" });
+  const request = "2af4fa0f-dd65-471d-9a09-96e6967dadc6";
+  await db.query("select claim_admin_sandbox_refund($1,$2,$3,$4,19900,19900)", [
+    USER,
+    sandbox,
+    ACCOUNT,
+    request,
+  ]);
+  await db.query(
+    "select save_admin_sandbox_refund($1,$2,$3,$4,19900,'usd','re_manual_full','succeeded')",
+    [request, sandbox, ACCOUNT, "pi_" + sandbox],
+  );
+  await db.query(
+    "select save_stripe_order_refund($1,$2,'live',$3,4900,'usd','re_summary','succeeded')",
+    [live, ACCOUNT, "pi_" + live],
+  );
+  await db.query("update orders set created_at='2026-07-01T04:00:00Z' where id in ($1,$2)", [
+    live,
+    sandbox,
+  ]);
+  await db.query(
+    "update stripe_order_checkout_events set received_at='2026-07-01T04:00:00Z' where order_id in ($1,$2)",
+    [live, sandbox],
+  );
+  await db.query(
+    "update stripe_order_refunds set updated_at='2026-07-02T03:59:59Z' where order_id in ($1,$2)",
+    [live, sandbox],
+  );
+  const result = (
+    await db.query("select admin_order_summary('2026-07-01','2026-07-01') as summary")
+  ).rows[0];
+  expect(result).toMatchObject({
+    summary: {
+      orders: 1,
+      stripePaid: 1,
+      grossCents: 19900,
+      netCents: 15000,
+      refunds: 1,
+      refundedCents: 4900,
+      intakeUnconfirmed: 1,
+    },
+  });
+  await db.exec("set role authenticated");
+  try {
+    await expect(db.query("select admin_order_summary('2026-07-01','2026-07-01')")).rejects.toThrow(
+      /permission denied/i,
+    );
+    await expect(db.query("select * from stripe_admin_refund_requests")).rejects.toThrow(
+      /permission denied/i,
+    );
+  } finally {
+    await db.exec("reset role");
+  }
+});
+
+it("excludes pending refunds from the unconfirmed intake count without dropping paid orders", async () => {
+  const order = await reserve("summary-pending-refund", "live");
+  await apply(order, { mode: "live" });
+  await db.query("update orders set created_at='2026-10-02T04:00:00Z' where id = $1", [order]);
+  const summary = () =>
+    db.query("select admin_order_summary('2026-10-02','2026-10-02') as summary");
+  expect((await summary()).rows).toMatchObject([
+    { summary: { orders: 1, stripePaid: 1, intakeUnconfirmed: 1 } },
+  ]);
+  await db.query("select claim_stripe_order_refund($1,$2,'live')", [order, ACCOUNT]);
+  expect((await summary()).rows).toMatchObject([
+    { summary: { orders: 1, stripePaid: 1, intakeUnconfirmed: 0 } },
+  ]);
+  await db.query(
+    "select save_stripe_order_refund($1,$2,'live',$3,19900,'usd','re_intake_failed','failed')",
+    [order, ACCOUNT, "pi_" + order],
+  );
+  expect(
+    (
+      await db.query(
+        "select refund_status, full_refund_requested from order_overviews where id=$1",
+        [order],
+      )
+    ).rows,
+  ).toEqual([{ refund_status: "failed", full_refund_requested: true }]);
+  expect((await summary()).rows).toMatchObject([
+    { summary: { orders: 1, stripePaid: 1, intakeUnconfirmed: 1 } },
+  ]);
+});
+
+async function paidOrderForReminder(key: string, paidHoursAgo: number, mode = "live") {
+  const orderId = await reserve(key, mode);
+  await apply(orderId, { mode, session: "cs_" + mode + "_" + orderId });
+  await db.query(
+    "update stripe_order_checkout_events set received_at = now() - make_interval(hours => $2) where order_id = $1",
+    [orderId, paidHoursAgo],
+  );
+  return orderId;
+}
+
+async function intakeEvent(orderId: string, environment: "live" | "test", event: string) {
+  const masterId = environment + "_" + orderId;
+  await db.query(
+    "insert into beluga_visits(master_id, environment, order_id) values ($1, $2, $3)",
+    [masterId, environment, orderId],
+  );
+  await db.query("select receive_beluga_webhook($1, $2::jsonb, $3)", [
+    environment,
+    JSON.stringify({ masterId, event }),
+    "a".repeat(64),
+  ]);
+}
+
+it("reports a same-mode cancellation request without reclassifying the order or its payment", async () => {
+  const order = await paidOrderForReminder("cancel-request", 30);
+  await db.query("update orders set created_at = '2026-07-03T12:00:00Z' where id = $1", [order]);
+
+  const progress = () =>
+    db.query(
+      "select cancellation_requested, status, payment_status, refund_status from order_overviews where id = $1",
+      [order],
+    );
+  await intakeEvent(order, "test", "CONSULT_CANCELED");
+  expect((await progress()).rows[0]).toMatchObject({ cancellation_requested: false });
+
+  await intakeEvent(order, "live", "CONSULT_CANCELED");
+  expect((await progress()).rows[0]).toEqual({
+    cancellation_requested: true,
+    status: "paid",
+    payment_status: "paid",
+    refund_status: null,
+  });
+  const { rows } = await db.query(
+    "select admin_order_summary('2026-07-03','2026-07-03') as summary",
+  );
+  expect(rows[0]).toMatchObject({
+    summary: { orders: 1, stripePaid: 1, intakeUnconfirmed: 0, canceled: 0 },
+  });
+});
+
+it("queues the current reminder once at 24 hours and days 3, 7, 10 and 13", async () => {
+  const schedule = [
+    { hours: 23, day: null },
+    { hours: 24, day: 1 },
+    { hours: 72, day: 3 },
+    { hours: 168, day: 7 },
+    { hours: 240, day: 10 },
+    { hours: 312, day: 13 },
+    { hours: 336, day: null },
+  ];
+  const orders = await Promise.all(
+    schedule.map(({ hours }) => paidOrderForReminder("reminder-hours-" + hours, hours)),
+  );
+  // A later duplicate completion should not restart the first order's clock.
+  await apply(orders[1]!, {
+    mode: "live",
+    session: "cs_live_" + orders[1],
+    event: "later-completion",
+  });
+  await Promise.all([
+    db.query("select queue_checkout_intake_reminders()"),
+    db.query("select queue_checkout_intake_reminders()"),
+  ]);
+  const { rows } = await db.query<{ order_id: string; reminder_day: number }>(
+    "select order_id, reminder_day from checkout_intake_reminders where order_id = any($1::uuid[])",
+    [orders],
+  );
+  expect(rows).toHaveLength(5);
+  expect(orders.map((id) => rows.find((row) => row.order_id === id)?.reminder_day ?? null)).toEqual(
+    schedule.map(({ day }) => day),
+  );
+});
+
+it("ignores Sandbox, unpaid and closed orders and stops queued work after live intake events", async () => {
+  const sandbox = await paidOrderForReminder("reminder-sandbox", 30, "test");
+  const unpaid = await reserve("reminder-unpaid", "live");
+  const noPaymentReceipt = await reserve("reminder-no-receipt", "live");
+  await db.query("update stripe_order_checkout set payment_status = 'paid' where order_id = $1", [
+    noPaymentReceipt,
+  ]);
+  await db.query("update orders set status = 'paid' where id = $1", [noPaymentReceipt]);
+  const refunded = await paidOrderForReminder("reminder-refunded", 30);
+  await db.query(
+    "update stripe_order_checkout set payment_status = 'refunded' where order_id = $1",
+    [refunded],
+  );
+  const refundRequested = await paidOrderForReminder("reminder-refund-requested", 30);
+  await db.query("select claim_stripe_order_refund($1, $2, 'live')", [refundRequested, ACCOUNT]);
+  const canceled = await paidOrderForReminder("reminder-canceled", 30);
+  const submitted = await paidOrderForReminder("reminder-submitted", 30);
+  const stillDue = await paidOrderForReminder("reminder-still-due", 30);
+  await intakeEvent(canceled, "live", "CONSULT_CANCELED");
+  await intakeEvent(stillDue, "test", "FORM_SUBMITTED");
+  await db.query("select queue_checkout_intake_reminders()");
+  await intakeEvent(submitted, "live", "FORM_SUBMITTED");
+  const orders = [
+    sandbox,
+    unpaid,
+    noPaymentReceipt,
+    refunded,
+    refundRequested,
+    canceled,
+    submitted,
+    stillDue,
+  ];
+  const select = " where order_id = any($1::uuid[])";
+  const queued = await db.query("select order_id from checkout_intake_reminders" + select, [
+    orders,
+  ]);
+  const pending = await db.query(
+    "select order_id from pending_checkout_intake_reminders" + select,
+    [orders],
+  );
+  expect(queued.rows).toEqual(
+    expect.arrayContaining([{ order_id: submitted }, { order_id: stillDue }]),
+  );
+  expect(queued.rows).toHaveLength(2);
+  expect(pending.rows).toEqual([{ order_id: stillDue }]);
+  await db.query("update checkout_intake_reminders set sent_at = now() where order_id = $1", [
+    stillDue,
+  ]);
+  expect(
+    (await db.query("select order_id from pending_checkout_intake_reminders" + select, [orders]))
+      .rows,
+  ).toEqual([]);
+});
+
+it("keeps the reminder queue, candidate views and cron RPC from client roles", async () => {
+  for (const role of ["anon", "authenticated"]) {
+    const { rows } = await db.query(
+      `select has_table_privilege($1, 'public.checkout_intake_reminders', 'select') as queue,
+        has_table_privilege($1, 'public.eligible_checkout_intake_reminders', 'select') as eligible,
+        has_table_privilege($1, 'public.pending_checkout_intake_reminders', 'select') as pending,
+        has_function_privilege($1, 'public.queue_checkout_intake_reminders()', 'execute') as enqueue`,
+      [role],
+    );
+    expect(rows).toEqual([{ queue: false, eligible: false, pending: false, enqueue: false }]);
+  }
+  await db.exec("set role service_role");
+  try {
+    await expect(db.query("select queue_checkout_intake_reminders()")).resolves.toBeDefined();
+    await expect(db.query("delete from checkout_intake_reminders")).rejects.toThrow(
+      /permission denied/i,
+    );
   } finally {
     await db.exec("reset role");
   }
