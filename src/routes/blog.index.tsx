@@ -1,5 +1,9 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { BLOG_POSTS } from "@/features/blog/blog-data";
+import { publicSiteOrigin } from "@/lib/site-url";
+
+const siteOrigin = publicSiteOrigin(import.meta.env.VITE_SITE_URL);
+const blogUrl = siteOrigin && `${siteOrigin}/blog`;
 
 export const Route = createFileRoute("/blog/")({
   head: () => ({
@@ -9,10 +13,10 @@ export const Route = createFileRoute("/blog/")({
       { property: "og:title", content: "Health & Wellness Blog | LegacyRX" },
       { property: "og:description", content: "Clear, clinician-informed articles about weight management, hormone health, healthy aging, and telehealth care." },
       { property: "og:type", content: "website" },
-      { property: "og:url", content: "https://legacyrx.net/blog" },
+      ...(blogUrl ? [{ property: "og:url", content: blogUrl }] : []),
       { name: "twitter:card", content: "summary" },
     ],
-    links: [{ rel: "canonical", href: "https://legacyrx.net/blog" }],
+    links: blogUrl ? [{ rel: "canonical", href: blogUrl }] : [],
   }),
   component: BlogPage,
 });

@@ -13,9 +13,9 @@ it.each(["payment", "cancellation", "refund", "reminder"] as const)(
   },
 );
 
-it("uses the public domain by default and rejects an insecure remote site origin", () => {
-  expect(checkoutTransactionalEmail("payment").text).toContain("https://legacyrx.net/account");
-  expect(() => checkoutTransactionalEmail("payment", "http://example.test")).toThrow(
-    /VITE_SITE_URL/,
-  );
-});
+it.each([undefined, "  ", "http://example.test"])(
+  "requires a configured, secure site origin instead of %s",
+  (origin) => {
+    expect(() => checkoutTransactionalEmail("payment", origin)).toThrow(/VITE_SITE_URL/);
+  },
+);

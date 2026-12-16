@@ -2,7 +2,7 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { supabaseAdmin } from "../src/integrations/supabase/client.server.ts";
 import { checkoutTransactionalEmail } from "../src/features/notifications/checkout-transactional-email.ts";
-import { publicSiteOrigin } from "../src/lib/site-url.ts";
+import { publicSiteOrigin, requirePublicSiteOrigin } from "../src/lib/site-url.ts";
 
 const { values } = parseArgs({
   options: {
@@ -12,7 +12,7 @@ const { values } = parseArgs({
 });
 
 function localOrigin(value, name) {
-  const origin = value && publicSiteOrigin(value);
+  const origin = publicSiteOrigin(value);
   if (!origin || !["localhost", "127.0.0.1", "[::1]"].includes(new URL(origin).hostname)) {
     throw new Error(`${name} must point to a local service.`);
   }
@@ -74,7 +74,7 @@ async function main() {
   const order = z.string().uuid().safeParse(values["order-id"]);
   if (!order.success) throw new Error("Provide a local Stripe Sandbox order UUID with --order-id.");
   const mailpit = localOrigin(values.mailpit, "Mailpit");
-  const siteUrl = publicSiteOrigin(process.env.VITE_SITE_URL);
+  const siteUrl = requirePublicSiteOrigin(process.env.VITE_SITE_URL);
   const { data, error } = await supabaseAdmin.rpc("claim_sandbox_checkout_emails", {
     p_order_id: order.data,
   });

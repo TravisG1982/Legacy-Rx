@@ -91,7 +91,7 @@ export const Route = createFileRoute("/ccpa-opt-out")({
       <p>You may submit a request to know or delete by submitting a request to us by either:</p>
       <ul>
         <li>Emailing us at <a href="mailto:support@legacyrx.net">support@legacyrx.net</a></li>
-        <li>Visiting our website and contacting us at <a href="https://legacyrx.net/pages/contact" target="_blank" rel="noopener noreferrer">https://legacyrx.net/pages/contact</a></li>
+        <li>Visiting our website and contacting us through our <Link to="/contact-us" target="_blank" rel="noopener noreferrer">Contact Us page</Link></li>
       </ul>
       <p>To process your request, we must be able to verify your identity i.e., confirm that the person making the request is the person about whom we collected the personal information, or is someone authorized to act as the authorized agent on that person's behalf. We will verify your identity by asking that you provide certain information to us that will allow us to confirm you are who you say you are, such as contact information, Account information and/or health information.</p>
       <p>You may designate an authorized agent to make a request on your behalf. When you use an authorized agent to submit a request for access or deletion, you must provide the authorized agent with written permission to do so, and, in certain circumstances, we may ask you to verify your own identity directly with us. We may deny a request from an authorized agent that does not submit proof that they have been authorized by you to act on your behalf.</p>

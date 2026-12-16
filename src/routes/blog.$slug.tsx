@@ -1,5 +1,8 @@
 import { createFileRoute, Link, notFound } from "@tanstack/react-router";
 import { getBlogPost } from "@/features/blog/blog-data";
+import { publicSiteOrigin } from "@/lib/site-url";
+
+const siteOrigin = publicSiteOrigin(import.meta.env.VITE_SITE_URL);
 
 export const Route = createFileRoute("/blog/$slug")({
   loader: ({ params }) => {
@@ -9,10 +12,10 @@ export const Route = createFileRoute("/blog/$slug")({
   },
   head: ({ params, loaderData }) => {
     const post = loaderData?.post;
-    const url = `https://legacyrx.net/blog/${params.slug}`;
     if (!post) {
       return { meta: [{ title: "Article not found | LegacyRX" }, { name: "robots", content: "noindex" }] };
     }
+    const url = siteOrigin && `${siteOrigin}/blog/${params.slug}`;
     return {
       meta: [
         { title: `${post.metaTitle ?? post.title} | LegacyRX` },
@@ -20,12 +23,12 @@ export const Route = createFileRoute("/blog/$slug")({
         { property: "og:title", content: post.title },
         { property: "og:description", content: post.description },
         { property: "og:type", content: "article" },
-        { property: "og:url", content: url },
+        ...(url ? [{ property: "og:url", content: url }] : []),
         { property: "article:published_time", content: post.date },
         { property: "article:author", content: post.author },
         { name: "twitter:card", content: "summary" },
       ],
-      links: [{ rel: "canonical", href: url }],
+      links: url ? [{ rel: "canonical", href: url }] : [],
       scripts: [{
         type: "application/ld+json",
         children: JSON.stringify({
@@ -35,7 +38,7 @@ export const Route = createFileRoute("/blog/$slug")({
           description: post.description,
           datePublished: post.date,
           author: { "@type": "Organization", name: post.author },
-          publisher: { "@type": "Organization", name: "LegacyRX", url: "https://legacyrx.net" },
+          publisher: { "@type": "Organization", name: "LegacyRX", url: siteOrigin },
           mainEntityOfPage: url,
         }),
       }],
