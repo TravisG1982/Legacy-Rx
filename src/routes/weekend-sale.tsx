@@ -15,8 +15,8 @@ import t2Img from "@/assets/ldo-t2.webp";
 import t3Img from "@/assets/ldo-t3.webp";
 import doctorImg from "@/assets/ldo-doctor.webp";
 import metabolismImg from "@/assets/ldo-metabolism.webp";
-import { useFromPrices } from "@/hooks/use-live-prices";
-import { trackGa4 } from "@/lib/analytics";
+import { useFromPrices } from "@/features/catalog/use-live-prices";
+import { trackGa4 } from "@/features/analytics/analytics";
 
 
 export const Route = createFileRoute("/weekend-sale")({

@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { CtaBand } from "../components/Brand";
+import { AssessmentCtaBand } from "@/features/assessment/AssessmentCtaBand";
 import boxImage from "../assets/legacyrx-box.webp";
 
 export const Route = createFileRoute("/how-it-works")({
@@ -68,7 +68,7 @@ function HowItWorksPage() {
         </div>
       </section>
 
-      <CtaBand />
+      <AssessmentCtaBand />
     </>
   );
 }

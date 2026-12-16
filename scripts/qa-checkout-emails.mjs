@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 import { z } from "zod";
 import { supabaseAdmin } from "../src/integrations/supabase/client.server.ts";
-import { checkoutTransactionalEmail } from "../src/lib/checkout-transactional-email.ts";
+import { checkoutTransactionalEmail } from "../src/features/notifications/checkout-transactional-email.ts";
 import { publicSiteOrigin } from "../src/lib/site-url.ts";
 
 const { values } = parseArgs({

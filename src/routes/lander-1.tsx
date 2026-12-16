@@ -4,7 +4,7 @@ import semaVial from "@/assets/semaglutide-vial.webp";
 import tirzVial from "@/assets/tirzepatide-vial.webp";
 import brandLogo from "@/assets/legacyrx-burgundy.webp";
 import footerLogo from "@/assets/legacyrx-cream.webp";
-import { useFromPrices } from "@/hooks/use-live-prices";
+import { useFromPrices } from "@/features/catalog/use-live-prices";
 
 export const Route = createFileRoute("/lander-1")({
   staticData: { layout: "chromeless" },

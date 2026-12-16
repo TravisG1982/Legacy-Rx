@@ -4,9 +4,9 @@ import { Faq } from "../components/Faq";
 import heroImage from "../assets/legacy-rx-hero.webp";
 import semaVial from "../assets/semaglutide-vial.webp";
 import tirzVial from "../assets/tirzepatide-vial.webp";
-import { CtaBand } from "../components/Brand";
-import { FAQS } from "../lib/legacyrx-data";
-import { useFromPrices } from "@/hooks/use-live-prices";
+import { AssessmentCtaBand } from "@/features/assessment/AssessmentCtaBand";
+import { FAQS } from "@/features/catalog/legacyrx-data";
+import { useFromPrices } from "@/features/catalog/use-live-prices";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -359,7 +359,7 @@ function HomePage() {
         </div>
       </section>
 
-      <CtaBand />
+      <AssessmentCtaBand />
     </>
   );
 }

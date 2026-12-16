@@ -19,3 +19,8 @@ is `src/routes/__root.tsx`.
 | `__root.tsx` | app shell - wraps every page; preserve `<Outlet />` |
 
 `routeTree.gen.ts` is auto-generated. Don't edit it by hand.
+
+Route modules hold framework entry points such as search validation, loaders,
+metadata and HTTP handlers. Feature screens and supporting logic live in
+`src/features`. Provider webhook implementations live with their integrations
+or with the feature that owns the workflow.

@@ -3,10 +3,10 @@ import semaVial from "@/assets/semaglutide-vial.webp";
 import tirzVial from "@/assets/tirzepatide-vial.webp";
 import brandLogo from "@/assets/legacyrx-burgundy.webp";
 import footerLogo from "@/assets/legacyrx-cream.webp";
-import { useFromPrices } from "@/hooks/use-live-prices";
-import { useOfferDeadline } from "@/hooks/use-offer-deadline";
-import { trackGa4 } from "@/lib/analytics";
-import { MEDS } from "@/lib/legacyrx-data";
+import { useFromPrices } from "@/features/catalog/use-live-prices";
+import { useOfferDeadline } from "@/features/offers/use-offer-deadline";
+import { trackGa4 } from "@/features/analytics/analytics";
+import { MEDS } from "@/features/catalog/legacyrx-data";
 import hipaaLogo from "@/assets/hipaa-compliant-transparent.webp";
 import legitScriptLogo from "@/assets/legitscript-certified.webp";
 

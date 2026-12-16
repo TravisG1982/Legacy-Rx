@@ -1,7 +1,7 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
-import { authRedirectUrl, cancelAuthCallbackPending, consumeAuthReturn, markAuthCallbackPending, prepareAuthReturn } from "@/lib/auth-return";
+import { authRedirectUrl, cancelAuthCallbackPending, consumeAuthReturn, markAuthCallbackPending, prepareAuthReturn } from "@/features/auth/auth-return";
 
 export const Route = createFileRoute("/auth")({
   head: () => ({

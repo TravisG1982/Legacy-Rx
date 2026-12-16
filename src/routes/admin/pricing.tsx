@@ -1,6 +1,6 @@
 import { createFileRoute, useRouter } from "@tanstack/react-router";
-import { adminListPricing } from "@/lib/pricing.functions";
-import type { AdminPricingRow } from "@/lib/pricing-types";
+import { adminListPricing } from "@/features/catalog/pricing.functions";
+import type { AdminPricingRow } from "@/features/catalog/pricing-types";
 
 export const Route = createFileRoute("/admin/pricing")({
   head: () => ({

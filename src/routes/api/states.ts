@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { STATE_CODES, STATES } from "@/lib/legacyrx-data";
+import { STATE_CODES, STATES } from "@/features/catalog/legacyrx-data";
 
 /** State choices are part of the LegacyRX catalog; no retired vendor is called. */
 export const Route = createFileRoute("/api/states")({

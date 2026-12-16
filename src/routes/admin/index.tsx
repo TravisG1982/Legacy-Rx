@@ -1,5 +1,5 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
-import { allowedAdminSections } from "@/lib/admin-navigation";
+import { allowedAdminSections } from "@/features/admin/admin-navigation";
 
 export const Route = createFileRoute("/admin/")({
   beforeLoad: ({ context: { admin } }) => {

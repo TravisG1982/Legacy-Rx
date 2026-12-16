@@ -9,7 +9,7 @@ const state = vi.hoisted(() => ({
   patch: null as Record<string, unknown> | null,
 }));
 
-vi.mock("@/lib/fuse-brand.server", () => ({ verifyFuseSignature: async () => true }));
+vi.mock("@/integrations/fusehealth/fuse-brand.server", () => ({ verifyFuseSignature: async () => true }));
 vi.mock("@/integrations/supabase/client.server", () => ({
   supabaseAdmin: {
     from: (table: string) => {

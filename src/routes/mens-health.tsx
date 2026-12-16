@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { HormoneProgram } from "@/components/HormoneProgram";
+import { HormoneProgram } from "@/features/catalog/HormoneProgram";
 
 export const Route = createFileRoute("/mens-health")({
   head: () => ({

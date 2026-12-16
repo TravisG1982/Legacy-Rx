@@ -8,8 +8,8 @@ const { rpc, account, getRefund } = vi.hoisted(() => ({
   getRefund: vi.fn(),
 }));
 vi.mock("@/integrations/supabase/client.server", () => ({ supabaseAdmin: { rpc } }));
-vi.mock("@/lib/stripe-checkout-config.server", async (original) => {
-  const actual = await original<typeof import("@/lib/stripe-checkout-config.server")>();
+vi.mock("@/features/checkout/stripe-checkout-config.server", async (original) => {
+  const actual = await original<typeof import("@/features/checkout/stripe-checkout-config.server")>();
   return {
     ...actual,
     stripeWebhookConnection() {

@@ -11,12 +11,12 @@ const { rpc, insert, from, stripeConnection, createRefund } = vi.hoisted(() => (
 vi.mock("@/integrations/supabase/client.server", () => ({
   supabaseAdmin: { rpc, from },
 }));
-vi.mock("@/lib/stripe-checkout-config.server", () => ({
+vi.mock("@/features/checkout/stripe-checkout-config.server", () => ({
   stripeWebhookConnection: stripeConnection,
 }));
 import { Route } from "./beluga";
-import { MAX_BELUGA_BODY_BYTES, reserveBelugaVisit } from "@/lib/beluga-webhook.server";
-import { refundReferredBelugaVisit } from "@/lib/beluga-referred-refund.server";
+import { MAX_BELUGA_BODY_BYTES, reserveBelugaVisit } from "@/integrations/beluga/beluga-webhook.server";
+import { refundReferredBelugaVisit } from "@/features/checkout/beluga-referred-refund.server";
 
 const handler = (
   Route.options.server!.handlers as {

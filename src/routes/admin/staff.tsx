@@ -5,8 +5,8 @@ import {
   changeAdminStaff,
   listAdminStaff,
   type ChangeStaffInput,
-} from "@/lib/admin-staff.functions";
-import type { AdminPermission, PermissionFlags } from "@/lib/admin-policy";
+} from "@/features/admin/admin-staff.functions";
+import type { AdminPermission, PermissionFlags } from "@/features/admin/admin-policy";
 
 const permissionLabels = {
   view_orders: "View orders",
