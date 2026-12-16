@@ -4,6 +4,7 @@ import {
   cancelAdminSandboxOrder,
   closeAdminSandboxRefund,
   getAdminSandboxRefund,
+  resumeAdminSandboxFullRefund,
   submitAdminSandboxRefund,
 } from "@/features/admin/orders/admin-order-refunds.functions";
 import { orderMoney } from "@/features/orders/order-progress";
@@ -37,6 +38,7 @@ export function AdminSandboxRefund({
   const submitRefund = useServerFn(submitAdminSandboxRefund);
   const closeRefund = useServerFn(closeAdminSandboxRefund);
   const cancelOrder = useServerFn(cancelAdminSandboxOrder);
+  const resumeFullRefund = useServerFn(resumeAdminSandboxFullRefund);
   const [payment, setPayment] = useState<Payment>();
   const [confirmation, setConfirmation] = useState<Confirmation>();
   const [amount, setAmount] = useState("");
@@ -265,6 +267,23 @@ export function AdminSandboxRefund({
             </button>
           </div>
         </form>
+      ) : payment.canResumeEarlierFullRefund ? (
+        <>
+          <p>A full Sandbox refund has already been requested.</p>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={busy}
+            onClick={() =>
+              void refreshPayment(async () => {
+                const status = await resumeFullRefund({ data: { orderId } });
+                return refundNotices[status];
+              }, "Could not verify the previous refund. Check the Stripe Sandbox Dashboard.")
+            }
+          >
+            Check or resume previous refund
+          </button>
+        </>
       ) : (
         <p>No refundable balance.</p>
       )}

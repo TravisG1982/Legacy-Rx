@@ -6,6 +6,7 @@ import { AdminOrderNotes } from "./AdminOrderNotes";
 import { AdminOrderSummary } from "./AdminOrderSummary";
 import { AdminSandboxRefund } from "./AdminSandboxRefund";
 import { ClinicalProgress, PaymentProgress } from "@/features/orders/OrderProgress";
+import { belugaCreationErrorLabel } from "@/integrations/beluga/beluga-visit-diagnostics";
 import { defaultAdminOrderFilter, listAdminOrders, type AdminOrderFilter } from "./admin-orders.functions";
 import { ADMIN_ORDER_FILTERS, orderMoney, orderStatusLabel } from "@/features/orders/order-progress";
 
@@ -15,8 +16,40 @@ const orderDate = new Intl.DateTimeFormat("en-US", {
   dateStyle: "medium",
   timeZone: "America/New_York",
 });
+const visitAttemptDate = new Intl.DateTimeFormat("en-US", {
+  dateStyle: "medium",
+  timeStyle: "medium",
+  hourCycle: "h23",
+  timeZone: "UTC",
+});
 
 type OrderPage = Awaited<ReturnType<typeof listAdminOrders>>;
+
+function VisitIssue({ issue }: { issue: NonNullable<OrderPage["orders"][number]["visitIssue"]> }) {
+  const missingLink = issue.creation_status === "created";
+  const reason = belugaCreationErrorLabel(issue.creation_error_code);
+  return (
+    <div className="mt-2 rounded-md border border-line bg-cream-warm p-2 text-xs">
+      <p className="font-semibold">
+        {missingLink ? "Intake link needs review" : "Beluga visit creation needs review"}
+      </p>
+      <p className="lx-muted">
+        {reason ??
+          (missingLink
+            ? "A confirmed visit is missing its intake link."
+            : "Creation result unavailable.")}
+      </p>
+      {issue.creation_attempted_at && (
+        <p className="lx-muted">
+          Attempted{" "}
+          <time dateTime={issue.creation_attempted_at}>
+            {visitAttemptDate.format(new Date(issue.creation_attempted_at))} UTC
+          </time>
+        </p>
+      )}
+    </div>
+  );
+}
 
 export function OrdersPage() {
   const initial = route.useLoaderData();
@@ -51,7 +84,8 @@ function OrdersTable({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const filter = result?.filter ?? defaultAdminOrderFilter;
-  const { orders, hasNextPage, sandboxAvailable } = result?.data ?? initial;
+  const { orders, hasNextPage, sandboxAvailable, visitDiagnosticsUnavailable } =
+    result?.data ?? initial;
   const sandbox = filter.sandbox === true;
 
   async function load(next: AdminOrderFilter) {
@@ -134,6 +168,11 @@ function OrdersTable({
           No intake submission, completed consultation or prescription is recorded for these orders.
         </p>
       )}
+      {!error && visitDiagnosticsUnavailable && (
+        <p role="status" className="lx-muted mb-3 text-sm">
+          Beluga visit diagnostics are temporarily unavailable.
+        </p>
+      )}
       {busy && (
         <p role="status" className="mb-3 text-sm">
           Loading orders…
@@ -187,6 +226,7 @@ function OrdersTable({
                       </td>
                       <td className="px-3 py-3">
                         <ClinicalProgress order={order} staff />
+                        {order.visitIssue && <VisitIssue issue={order.visitIssue} />}
                       </td>
                       {canManageNotes && !sandbox && (
                         <td className="px-3 py-3">

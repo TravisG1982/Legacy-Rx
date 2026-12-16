@@ -36,7 +36,27 @@ export async function loadAdminSandboxRefundPayment(orderId: string, accountId: 
     p_account_id: accountId,
   });
   if (error) throw new Error("Stripe Sandbox payment unavailable.");
-  return sandboxPaymentSchema.parse(data);
+  const payment = sandboxPaymentSchema.parse(data);
+  if (
+    !payment.paymentIntent ||
+    payment.active ||
+    payment.availableCents > 0 ||
+    (payment.cancellation !== "unavailable" && payment.cancellation !== "resolved")
+  ) {
+    return { ...payment, canResumeEarlierFullRefund: false };
+  }
+
+  // Older checkout pages could start a full test refund without an admin request.
+  const order = await loadStripeOrderPayment(orderId, "test");
+  return {
+    ...payment,
+    canResumeEarlierFullRefund:
+      order.stripe_account_id === accountId &&
+      order.stripe_payment_intent_id === payment.paymentIntent &&
+      order.payment_status === "paid" &&
+      Boolean(order.refund_requested_at) &&
+      (order.refund_status === null || order.refund_status === "pending"),
+  };
 }
 
 function refundStatus(refund: Stripe.Refund) {

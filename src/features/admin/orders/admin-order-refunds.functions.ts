@@ -96,6 +96,44 @@ export const cancelAdminSandboxOrder = createServerFn({ method: "POST" })
     }
   });
 
+export const resumeAdminSandboxFullRefund = createServerFn({ method: "POST" })
+  .validator((input: z.input<typeof orderInput>) => input)
+  .handler(async ({ data }) => {
+    const { setResponseHeader } = await import("@tanstack/react-start/server");
+    const { requireAdminAccess, validateAdminInput, auditAdminAction } =
+      await import("@/features/admin/admin-access.server");
+    const { stripeWebhookConnection } =
+      await import("@/features/checkout/stripe-checkout-config.server");
+    const { loadAdminSandboxRefundPayment, refundStripeOrder } =
+      await import("@/features/checkout/stripe-order-refunds.server");
+    setResponseHeader("Cache-Control", "no-store");
+    const action = "resume_sandbox_full_refund";
+    const { userId } = await requireAdminAccess("manage_order_refunds", action, "order");
+    const { orderId } = await validateAdminInput(userId, action, "order", data, orderInput.parse);
+    try {
+      const connection = stripeWebhookConnection();
+      if (connection?.mode !== "test") throw new Error("Stripe Sandbox is unavailable.");
+      const accountId = await connection.accountId();
+      const payment = await loadAdminSandboxRefundPayment(orderId, accountId);
+      if (!payment.canResumeEarlierFullRefund) throw new Error("No prior full refund is pending.");
+      const status = await refundStripeOrder(
+        { stripe: connection.stripe, mode: connection.mode, accountId },
+        orderId,
+      );
+      await auditAdminAction(
+        userId,
+        action,
+        "order",
+        orderId,
+        status === "failed" ? "failure" : "success",
+      );
+      return status;
+    } catch {
+      await auditAdminAction(userId, action, "order", orderId, "failure");
+      throw new Error("Could not verify the previous refund. Check the Stripe Sandbox Dashboard.");
+    }
+  });
+
 export const closeAdminSandboxRefund = createServerFn({ method: "POST" })
   .validator((input: z.input<typeof closeInput>) => input)
   .handler(async ({ data }) => {

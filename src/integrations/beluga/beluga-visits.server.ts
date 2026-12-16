@@ -30,14 +30,14 @@ async function loadVisit(masterId: string): Promise<Visit> {
 }
 
 async function transition(visit: Visit, patch: VisitUpdate): Promise<Visit | null> {
-  const { data, error } = await supabaseAdmin
+  const update = supabaseAdmin
     .from("beluga_visits")
     .update(patch)
     .eq("master_id", visit.master_id)
     .eq("environment", visit.environment)
-    .eq("creation_status", visit.creation_status)
-    .select(visitFields)
-    .maybeSingle();
+    .eq("creation_status", visit.creation_status);
+  if (visit.creation_status === "created") update.is("form_link", null);
+  const { data, error } = await update.select(visitFields).maybeSingle();
   if (error)
     throw new Error("Beluga visit result could not be saved. Resume with the same masterId.");
   return data;
@@ -57,7 +57,10 @@ export async function createOrRecoverBelugaVisit(masterId: string, input: Beluga
   if (visit.creation_status === "pending") {
     // Record intent before POST. Only one worker can acquire this transition.
     // A terminated process or an ambiguous response can only resume via GET.
-    const claimed = await transition(visit, { creation_status: "uncertain" });
+    const claimed = await transition(visit, {
+      creation_status: "uncertain",
+      creation_attempted_at: new Date().toISOString(),
+    });
     if (claimed) {
       visit = claimed;
       const creation = await client.create(payload);
@@ -66,20 +69,30 @@ export async function createOrRecoverBelugaVisit(masterId: string, input: Beluga
           creation_status: "created",
           form_link: creation.formLink,
           beluga_created_at: new Date().toISOString(),
+          creation_error_code: null,
         });
         if (saved) return result(saved);
         // A concurrent readback may have already confirmed creation. The POST
         // response still supplies a validated link that the lookup lacks.
         const current = await loadVisit(masterId);
         if (current.creation_status === "created" && current.form_link === null) {
-          return result((await transition(current, { form_link: creation.formLink })) ?? current);
+          const savedLink = await transition(current, {
+            form_link: creation.formLink,
+            creation_error_code: null,
+          });
+          return result(savedLink ?? (await loadVisit(masterId)));
         }
         return result(current);
       }
-      if (creation.state === "rejected") {
-        return result(
-          (await transition(visit, { creation_status: "failed" })) ?? (await loadVisit(masterId)),
-        );
+      const diagnosed = await transition(visit, {
+        creation_status: creation.state === "rejected" ? "failed" : "uncertain",
+        creation_error_code: creation.reason,
+      });
+      visit = diagnosed ?? (await loadVisit(masterId));
+      if (!diagnosed && visit.creation_status === "created" && visit.form_link === null) {
+        // A lookup can confirm the visit while the POST is still in flight.
+        const diagnosedLink = await transition(visit, { creation_error_code: creation.reason });
+        return result(diagnosedLink ?? (await loadVisit(masterId)));
       }
     } else {
       visit = await loadVisit(masterId);

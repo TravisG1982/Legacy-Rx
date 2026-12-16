@@ -165,21 +165,17 @@ it("keeps a paid order visible but withholds its intake link after a cancellatio
   expect(mocks.visit).not.toHaveBeenCalled();
 });
 
-it("withholds the Sandbox refund shortcut while the staff cancellation requires review", async () => {
-  mocks.getProgress.mockResolvedValue({
-    ...paidProgress,
-    cancellation_requested: true,
-    cancellation_review_required: true,
-  });
-  expect((await read()).result).toMatchObject({
+it("exposes payment status without a customer-facing Sandbox refund action", async () => {
+  const { result } = await read();
+  expect(result).toMatchObject({
     status: "paid",
-    cancellationRequested: true,
-    sandboxFullRefundAvailable: false,
+    canContinueIntake: true,
   });
+  expect(result).not.toHaveProperty("sandboxFullRefundAvailable");
+  expect(handlers).not.toHaveProperty("requestSandboxRefund_createServerFn_handler");
 });
 
-it("reports a failed attempt alongside a confirmed partial refund and removes the full Sandbox refund action", async () => {
-  expect((await read()).result).toMatchObject({ sandboxFullRefundAvailable: true });
+it("reports a failed attempt alongside a confirmed partial refund", async () => {
   mocks.getProgress.mockResolvedValue({
     ...paidProgress,
     refund_status: "succeeded",
@@ -191,7 +187,6 @@ it("reports a failed attempt alongside a confirmed partial refund and removes th
     refundStatus: "succeeded",
     refundFailed: true,
     refundedAmountCents: 500,
-    sandboxFullRefundAvailable: false,
     canContinueIntake: true,
   });
 
@@ -205,24 +200,23 @@ it("reports a failed attempt alongside a confirmed partial refund and removes th
   expect((await read()).result).toMatchObject({ status: "refunded", canContinueIntake: false });
 });
 
-it("blocks intake during an active staff refund and preserves the existing full refund retry", async () => {
+it("blocks intake during an active staff refund or an existing full refund request", async () => {
   mocks.getProgress.mockResolvedValue({ ...paidProgress, refund_status: "pending" });
   expect((await read()).result).toMatchObject({
     refundStatus: "pending",
-    sandboxFullRefundAvailable: false,
     canContinueIntake: false,
   });
   expect((await intake()).result).toEqual({ state: "review" });
   expect(mocks.visit).not.toHaveBeenCalled();
 
+  mocks.getProgress.mockResolvedValue(paidProgress);
   mocks.getPayment.mockResolvedValue({ ...payment, refund_requested_at: "now" });
-  expect((await read()).result).toMatchObject({ sandboxFullRefundAvailable: true });
-  mocks.getPayment.mockResolvedValue({
-    ...payment,
-    refund_requested_at: "now",
-    refund_status: "failed",
+  expect((await read()).result).toMatchObject({ canContinueIntake: false });
+  mocks.getProgress.mockResolvedValue({ ...paidProgress, refund_status: "failed" });
+  expect((await read()).result).toMatchObject({
+    refundStatus: "failed",
+    canContinueIntake: false,
   });
-  expect((await read()).result).toMatchObject({ sandboxFullRefundAvailable: false });
 });
 
 it("returns to the same intake after assessment expiry or an ambiguous Beluga reply", async () => {

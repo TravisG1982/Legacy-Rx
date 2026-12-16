@@ -8,6 +8,7 @@ import {
 } from "./stripe-order-checkout.server";
 import {
   closeReviewedSandboxRefund,
+  loadAdminSandboxRefundPayment,
   refundSandboxOrder,
   refundStripeOrder,
 } from "./stripe-order-refunds.server";
@@ -73,7 +74,7 @@ const row = {
 };
 const payment = { ...row, ...row.orders };
 
-function usePayment(data: unknown) {
+function mockOrderPayment(data: unknown) {
   const query = {
     select: () => query,
     eq: () => query,
@@ -84,7 +85,7 @@ function usePayment(data: unknown) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  usePayment(row);
+  mockOrderPayment(row);
   mock.rpc.mockResolvedValue({ data: orderId, error: null });
   mock.create.mockResolvedValue(session);
   mock.retrieve.mockResolvedValue(session);
@@ -93,7 +94,7 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 it("binds a live guest order to the assessment and allows recovery by its verified email", async () => {
-  usePayment({ ...row, orders: { ...row.orders, user_id: null } });
+  mockOrderPayment({ ...row, orders: { ...row.orders, user_id: null } });
   const viewer = { id: userId, email: row.orders.email };
   await expect(loadCheckoutForViewer(orderId, "live", null)).resolves.toMatchObject({
     order_id: orderId,
@@ -178,7 +179,7 @@ it("replays a full refund with the same idempotency key and records its provider
     refund_requested_at: new Date().toISOString(),
     orders: { ...row.orders, stripe_payment_intent_id: "pi_captured" },
   };
-  usePayment(data);
+  mockOrderPayment(data);
   const refund = {
     id: "re_example",
     amount: session.amount_total,
@@ -199,7 +200,7 @@ it("replays a full refund with the same idempotency key and records its provider
       p_refund_status: "succeeded",
     }),
   );
-  usePayment({ ...data, refund_requested_at: "2020-01-01T00:00:00Z" });
+  mockOrderPayment({ ...data, refund_requested_at: "2020-01-01T00:00:00Z" });
   mock.listRefunds.mockReturnValue([refund]);
   await refundStripeOrder(account, orderId);
   expect(mock.listRefunds).toHaveBeenCalledExactlyOnceWith({ payment_intent: "pi_captured" });
@@ -262,6 +263,45 @@ function useReviewedSandboxRequest(canClose = true) {
     },
   });
 }
+
+it("offers Sandbox admin recovery only for an already-started full refund on the same account", async () => {
+  const panel = {
+    paymentIntent: "pi_captured",
+    availableCents: 0,
+    active: null,
+    cancellation: "unavailable",
+    canResumeCancellationRefund: false,
+  };
+  mock.rpc.mockResolvedValue({ data: panel, error: null });
+  const paid = {
+    ...row,
+    payment_status: "paid",
+    orders: { ...row.orders, stripe_payment_intent_id: panel.paymentIntent },
+  };
+  mockOrderPayment(paid);
+  await expect(loadAdminSandboxRefundPayment(orderId, accountId)).resolves.toMatchObject({
+    canResumeEarlierFullRefund: false,
+  });
+
+  const requested = {
+    ...paid,
+    refund_requested_at: new Date().toISOString(),
+    refund_status: "pending",
+  };
+  mockOrderPayment(requested);
+  await expect(loadAdminSandboxRefundPayment(orderId, accountId)).resolves.toMatchObject({
+    canResumeEarlierFullRefund: true,
+  });
+  for (const order of [
+    { ...requested, stripe_account_id: "acct_other" },
+    { ...requested, refund_status: "failed" },
+  ]) {
+    mockOrderPayment(order);
+    await expect(loadAdminSandboxRefundPayment(orderId, accountId)).resolves.toMatchObject({
+      canResumeEarlierFullRefund: false,
+    });
+  }
+});
 
 it("closes a reviewed Sandbox request only after checking for its matching Stripe refund", async () => {
   useReviewedSandboxRequest();

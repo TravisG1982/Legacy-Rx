@@ -26,9 +26,15 @@ const fixture = vi.hoisted(() => ({
   deleteError: false,
   staffCalls: [] as Array<{ name: string; args: Record<string, unknown> }>,
   orderFilters: [] as Array<[operator: string, column: string, value: unknown]>,
+  orderRows: [] as Array<Record<string, unknown>>,
+  belugaFilters: [] as Array<[operator: string, column: string, value: unknown]>,
+  belugaRows: [] as Array<Record<string, unknown>>,
+  belugaLookupFailed: false,
   stripeMode: "live" as "test" | "live",
   sandboxRefunds: [] as object[],
   closedSandboxRefunds: [] as object[],
+  canResumeEarlierFullRefund: false,
+  resumedFullRefunds: [] as object[],
 }));
 const actorId = fixture.userId;
 const leadId = "00000000-0000-0000-0000-000000000002";
@@ -103,7 +109,30 @@ vi.mock("@/integrations/supabase/client.server", () => ({
           order: () => query,
           range: () => query,
           then: (resolve: (result: { data: unknown[]; error: null }) => unknown) =>
-            Promise.resolve(resolve({ data: [], error: null })),
+            Promise.resolve(resolve({ data: fixture.orderRows, error: null })),
+        };
+        return query;
+      }
+      if (table === "beluga_visits") {
+        const query = {
+          select: (columns: string) => {
+            fixture.belugaFilters.push(["select", columns, null]);
+            return query;
+          },
+          eq: (column: string, value: unknown) => {
+            fixture.belugaFilters.push(["eq", column, value]);
+            return query;
+          },
+          in: (column: string, value: unknown) => {
+            fixture.belugaFilters.push(["in", column, value]);
+            return query;
+          },
+          or: async (filter: string) => {
+            fixture.belugaFilters.push(["or", filter, null]);
+            return fixture.belugaLookupFailed
+              ? { data: null, error: { code: "PGRST204" } }
+              : { data: fixture.belugaRows, error: null };
+          },
         };
         return query;
       }
@@ -161,6 +190,13 @@ vi.mock("@/features/checkout/stripe-checkout-config.server", () => ({
   }),
 }));
 vi.mock("@/features/checkout/stripe-order-refunds.server", () => ({
+  loadAdminSandboxRefundPayment: async () => ({
+    canResumeEarlierFullRefund: fixture.canResumeEarlierFullRefund,
+  }),
+  refundStripeOrder: async (account: { mode: string; accountId: string }, orderId: string) => {
+    fixture.resumedFullRefunds.push({ mode: account.mode, accountId: account.accountId, orderId });
+    return "succeeded";
+  },
   refundSandboxOrder: async (account: { mode: string }, input: object) => {
     fixture.sandboxRefunds.push({ mode: account.mode, ...input });
     return "succeeded";
@@ -201,6 +237,7 @@ const handlers = {
   exportAdminOrders: exportFns.exportAdminOrders_createServerFn_handler,
   submitAdminSandboxRefund: refundFns.submitAdminSandboxRefund_createServerFn_handler,
   closeAdminSandboxRefund: refundFns.closeAdminSandboxRefund_createServerFn_handler,
+  resumeAdminSandboxFullRefund: refundFns.resumeAdminSandboxFullRefund_createServerFn_handler,
 };
 
 const payloads: Record<keyof typeof handlers, unknown> = {
@@ -224,6 +261,7 @@ const payloads: Record<keyof typeof handlers, unknown> = {
     requestId: "df575303-79ee-42d7-ba08-d43e9b7559a6",
     reviewedInStripe: true,
   },
+  resumeAdminSandboxFullRefund: { orderId: leadId },
   changeAdminStaff: {
     action: "grant",
     email: "staff@example.test",
@@ -279,9 +317,15 @@ beforeEach(() => {
   fixture.deleteError = false;
   fixture.staffCalls.length = 0;
   fixture.orderFilters.length = 0;
+  fixture.orderRows.length = 0;
+  fixture.belugaFilters.length = 0;
+  fixture.belugaRows.length = 0;
+  fixture.belugaLookupFailed = false;
   fixture.stripeMode = "live";
   fixture.sandboxRefunds.length = 0;
   fixture.closedSandboxRefunds.length = 0;
+  fixture.canResumeEarlierFullRefund = false;
+  fixture.resumedFullRefunds.length = 0;
 });
 
 describe("direct admin server functions", () => {
@@ -339,6 +383,7 @@ describe("direct admin server functions", () => {
       orders: [],
       hasNextPage: false,
       sandboxAvailable: false,
+      visitDiagnosticsUnavailable: false,
     });
     expect((await call("listAdminStaff")).error).toBeTruthy();
     expect((await call("changeAdminStaff")).error).toBeTruthy();
@@ -363,6 +408,85 @@ describe("direct admin server functions", () => {
       ["eq", "cancellation_requested", false],
       ["or", "refund_status.is.null,refund_status.neq.pending", null],
     ]);
+  });
+
+  it("shows only safe visit creation diagnostics for authorized orders in the current mode", async () => {
+    const paid = {
+      id: leadId,
+      status: "paid",
+      payment_status: "paid",
+      environment: "stripe_live",
+    };
+    const diagnostic = {
+      creation_status: "uncertain",
+      creation_attempted_at: "2026-12-16T12:00:00.000Z",
+      creation_error_code: "access_denied",
+    };
+    fixture.orderRows.push(paid, { ...paid, id: actorId, intake_submitted: true });
+    fixture.belugaRows.push({
+      master_id: "legacyrx_" + leadId,
+      order_id: leadId,
+      form_link: "https://example.test/private",
+      ...diagnostic,
+    });
+    fixture.role = { ...none, view_orders: false };
+    expect((await call("listAdminOrders")).error).toBeTruthy();
+    expect(fixture.belugaFilters).toEqual([]);
+
+    fixture.role.view_orders = true;
+    const live = await call("listAdminOrders");
+    expect(live.result).toMatchObject({
+      orders: [
+        { id: leadId, visitIssue: diagnostic },
+        { id: actorId, visitIssue: null },
+      ],
+    });
+    expect(JSON.stringify(live.result)).not.toContain("https://example.test/private");
+    expect(fixture.belugaFilters).toEqual([
+      [
+        "select",
+        "master_id,order_id,creation_status,creation_attempted_at,creation_error_code",
+        null,
+      ],
+      ["eq", "environment", "live"],
+      ["in", "master_id", ["legacyrx_" + leadId]],
+      [
+        "or",
+        "creation_status.in.(uncertain,failed),and(creation_status.eq.created,form_link.is.null)",
+        null,
+      ],
+    ]);
+
+    fixture.belugaFilters.length = 0;
+    fixture.role.manage_order_refunds = true;
+    fixture.stripeMode = "test";
+    fixture.orderRows.splice(0, fixture.orderRows.length, { ...paid, environment: "stripe_test" });
+    fixture.belugaRows[0]!.order_id = actorId;
+    const sandbox = await call("listAdminOrders", {
+      search: "",
+      status: "all",
+      page: 1,
+      sandbox: true,
+    });
+    expect(fixture.belugaFilters).toContainEqual(["eq", "environment", "test"]);
+    expect(sandbox.result).toMatchObject({ orders: [{ id: leadId, visitIssue: null }] });
+  });
+
+  it("keeps paid orders accessible when Beluga diagnostics cannot be loaded", async () => {
+    fixture.orderRows.push({
+      id: leadId,
+      status: "paid",
+      payment_status: "paid",
+      environment: "stripe_live",
+    });
+    fixture.belugaLookupFailed = true;
+    const result = await call("listAdminOrders");
+    expect(result.error).toBeUndefined();
+    expect(result.result).toMatchObject({
+      orders: [{ id: leadId, visitIssue: null }],
+      visitDiagnosticsUnavailable: true,
+    });
+    expect(fixture.audit.at(-1)).toMatchObject({ action: "view_orders", result: "success" });
   });
 
   it("requires the export permission and produces an allowlisted spreadsheet-safe CSV", async () => {
@@ -414,6 +538,33 @@ describe("direct admin server functions", () => {
     expect(fixture.closedSandboxRefunds).toEqual([
       { orderId: leadId, requestId: payload.requestId, actorId, mode: "test" },
     ]);
+  });
+
+  it("requires refund permission and MFA and resumes only an existing Sandbox full refund", async () => {
+    const action = "resumeAdminSandboxFullRefund";
+    fixture.stripeMode = "test";
+    fixture.role = { ...none, view_orders: true };
+    expect((await call(action)).error).toBeTruthy();
+    fixture.role.manage_order_refunds = true;
+    fixture.aal = "aal1";
+    expect((await call(action)).error).toBeTruthy();
+    fixture.aal = "aal2";
+    expect((await call(action)).error).toBeTruthy();
+    fixture.canResumeEarlierFullRefund = true;
+    fixture.stripeMode = "live";
+    expect((await call(action)).error).toBeTruthy();
+    expect(fixture.resumedFullRefunds).toEqual([]);
+
+    fixture.stripeMode = "test";
+    expect((await call(action)).result).toBe("succeeded");
+    expect(fixture.resumedFullRefunds).toEqual([
+      { orderId: leadId, mode: "test", accountId: "acct_sandbox" },
+    ]);
+    expect(fixture.audit.at(-1)).toMatchObject({
+      action: "resume_sandbox_full_refund",
+      object_id: leadId,
+      result: "success",
+    });
   });
 
   it("passes owner grants to the audited RPC and rejects incompatible permissions", async () => {

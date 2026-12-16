@@ -93,6 +93,8 @@ export type Database = {
           order_id: string | null;
           test_reference: string | null;
           creation_status: "pending" | "created" | "uncertain" | "failed";
+          creation_attempted_at: string | null;
+          creation_error_code: string | null;
           created_at: string;
           beluga_created_at: string | null;
           form_link: string | null;
@@ -103,12 +105,16 @@ export type Database = {
           order_id?: string | null;
           test_reference?: string | null;
           creation_status?: "pending" | "created" | "uncertain" | "failed";
+          creation_attempted_at?: string | null;
+          creation_error_code?: string | null;
           created_at?: string;
           beluga_created_at?: string | null;
           form_link?: string | null;
         };
         Update: {
           creation_status?: "pending" | "created" | "uncertain" | "failed";
+          creation_attempted_at?: string | null;
+          creation_error_code?: string | null;
           beluga_created_at?: string | null;
           form_link?: string | null;
         };

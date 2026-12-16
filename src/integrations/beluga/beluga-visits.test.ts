@@ -22,6 +22,10 @@ vi.mock("@/integrations/supabase/client.server.ts", () => ({
           filters.push([key, value]);
           return query;
         },
+        is(key: keyof Row, value: null) {
+          filters.push([key, value]);
+          return query;
+        },
         update(value: Partial<Row>) {
           patch = value;
           return query;
@@ -47,6 +51,8 @@ vi.mock("@/integrations/supabase/client.server.ts", () => ({
           rows.set(value.master_id, {
             ...value,
             creation_status: "pending",
+            creation_attempted_at: null,
+            creation_error_code: null,
             beluga_created_at: null,
             form_link: null,
             created_at: new Date().toISOString(),
@@ -85,6 +91,8 @@ beforeEach(() => {
     master_id: id,
     environment: "test",
     creation_status: "pending",
+    creation_attempted_at: null,
+    creation_error_code: null,
     form_link: null,
     order_id: null,
     test_reference: "synthetic",
@@ -106,6 +114,7 @@ describe("Beluga outbound workflow", () => {
   it("maps the assessment DOB and actual state, and stores the validated form link", async () => {
     fetchMock.mockImplementationOnce(async () => {
       expect(rows.get(id)?.creation_status).toBe("uncertain");
+      expect(rows.get(id)?.creation_attempted_at).toBeTruthy();
       return created();
     });
     await expect(createOrRecoverBelugaVisit(id, input)).resolves.toEqual({
@@ -129,6 +138,7 @@ describe("Beluga outbound workflow", () => {
     expect(body.formObj.patientPreference[0]).not.toHaveProperty("daysSupply");
     expect(rows.get(id)?.form_link).toBe(link);
     expect(rows.get(id)?.beluga_created_at).toBeTruthy();
+    expect(rows.get(id)?.creation_error_code).toBeNull();
     await createOrRecoverBelugaVisit(id, input);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -150,9 +160,16 @@ describe("Beluga outbound workflow", () => {
     await expect(createOrRecoverBelugaVisit(id, input)).resolves.toMatchObject({
       status: "uncertain",
     });
+    const attemptedAt = rows.get(id)?.creation_attempted_at;
+    expect(attemptedAt).toBeTruthy();
+    expect(rows.get(id)?.creation_error_code).toBe("timeout");
     await expect(createOrRecoverBelugaVisit(id, input)).resolves.toMatchObject({
       status: "created",
       formLink: null,
+    });
+    expect(rows.get(id)).toMatchObject({
+      creation_attempted_at: attemptedAt,
+      creation_error_code: "timeout",
     });
     expect(
       fetchMock.mock.calls.map(([url, init]) => [
@@ -215,16 +232,81 @@ describe("Beluga outbound workflow", () => {
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
   });
 
+  it("records the POST failure when a concurrent lookup already found the visit without a link", async () => {
+    let finish!: (response: Response) => void;
+    fetchMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(found());
+    const first = createOrRecoverBelugaVisit(id, input);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await expect(createOrRecoverBelugaVisit(id, input)).resolves.toMatchObject({
+      status: "created",
+      formLink: null,
+    });
+    finish(new Response("vendor details", { status: 503 }));
+    await expect(first).resolves.toMatchObject({ status: "created", formLink: null });
+    expect(rows.get(id)?.creation_error_code).toBe("http_error");
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
   it.each([
-    created("wrong_id"),
-    created(id, "http://forms.example.test/insecure"),
-    Response.json({ status: 400, error: "Something went wrong, please check all data" }),
-  ])("does not save an unverified create response", async (response) => {
-    fetchMock.mockResolvedValueOnce(response).mockResolvedValueOnce(missing());
+    ["access_denied", () => Promise.resolve(new Response("vendor details", { status: 401 }))],
+    ["access_denied", () => Promise.resolve(new Response("vendor details", { status: 403 }))],
+    ["http_error", () => Promise.resolve(new Response("vendor details", { status: 503 }))],
+    ["network_error", () => Promise.reject(new TypeError("synthetic network failure"))],
+    ["invalid_response", () => Promise.resolve(new Response("vendor details"))],
+    ["invalid_response", () => Promise.resolve(created("wrong_id"))],
+    ["invalid_response", () => Promise.resolve(created(id, "http://forms.example.test/insecure"))],
+    [
+      "invalid_response",
+      () => Promise.resolve(Response.json({ status: 400, error: "Unrecognized vendor error" })),
+    ],
+  ])("stores a safe %s diagnostic and never retries the POST", async (reason, respond) => {
+    fetchMock.mockImplementationOnce(respond).mockResolvedValueOnce(missing());
     await expect(createOrRecoverBelugaVisit(id, input)).resolves.toMatchObject({
       status: "uncertain",
       formLink: null,
     });
+    expect(rows.get(id)).toMatchObject({
+      creation_error_code: reason,
+      creation_attempted_at: expect.any(String),
+    });
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it("keeps creation diagnostics when the follow-up lookup also fails", async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response("private vendor response", { status: 401 }))
+      .mockResolvedValueOnce(new Response("private vendor response", { status: 403 }))
+      .mockResolvedValueOnce(missing());
+    await expect(createOrRecoverBelugaVisit(id, input)).rejects.toThrow(
+      "Beluga visit lookup could not be verified.",
+    );
+    expect(rows.get(id)).toMatchObject({
+      creation_status: "uncertain",
+      creation_attempted_at: expect.any(String),
+      creation_error_code: "access_denied",
+    });
+    await expect(createOrRecoverBelugaVisit(id, input)).resolves.toMatchObject({
+      status: "uncertain",
+    });
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it("releases an HTTP error body without reading it", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ cancel });
+    fetchMock.mockResolvedValueOnce(new Response(body, { status: 503 }));
+    await expect(belugaVisitClient("test").create(buildBelugaIntake(id, input))).resolves.toEqual({
+      state: "uncertain",
+      reason: "http_error",
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it("records explicit validation errors returned in a successful HTTP response", async () => {
@@ -232,6 +314,7 @@ describe("Beluga outbound workflow", () => {
     await expect(createOrRecoverBelugaVisit(id, input)).resolves.toMatchObject({
       status: "failed",
     });
+    expect(rows.get(id)?.creation_error_code).toBe("request_rejected");
     await createOrRecoverBelugaVisit(id, input);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });

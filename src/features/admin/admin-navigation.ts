@@ -4,7 +4,7 @@ const sections = [
   { to: "/admin/orders", label: "Orders", permission: "view_orders" },
   { to: "/admin/leads", label: "Leads", permission: "view_leads" },
   { to: "/admin/pricing", label: "Pricing", permission: "view_pricing" },
-  { to: "/admin/staff", label: "Staff", permission: "manage_staff" },
+  { to: "/admin/staff", label: "Team access", permission: "manage_staff" },
 ] as const;
 
 export type AdminSectionPath = (typeof sections)[number]["to"];

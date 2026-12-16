@@ -64,6 +64,7 @@ beforeAll(async () => {
     "20261016091809_add_subscriptions_coupons_accounts.sql",
     "20261023120000_admin_roles_and_audit.sql",
     "20261117120000_beluga_webhook_receiver.sql",
+    "20261130120000_beluga_visit_creation.sql",
     "20261215120000_create_stripe_order_checkout.sql",
     "20261215130000_admin_order_views_and_staff.sql",
     "20261215140000_prepare_checkout_intake_reminders.sql",
@@ -73,6 +74,7 @@ beforeAll(async () => {
     "20261216120000_sandbox_beluga_cancellations.sql",
     "20261216130000_scope_checkout_intake_reminders.sql",
     "20261216140000_allow_beluga_fulfillment_receipts.sql",
+    "20261216150000_beluga_visit_creation_diagnostics.sql",
   ]) {
     await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
   }
@@ -96,6 +98,44 @@ it("reserves one order per assessment and gives fresh assessments their own orde
     "insert into beluga_visits(master_id,environment,order_id) values('local-synthetic','test',$1)",
     [first],
   );
+});
+
+it("keeps visit creation diagnostics nullable, allowlisted and restricted to the service role", async () => {
+  const order = await reserve("visit-diagnostic");
+  const masterId = "legacyrx_" + order;
+  await db.query("insert into beluga_visits(master_id,environment,order_id) values($1,'test',$2)", [
+    masterId,
+    order,
+  ]);
+  const read = () =>
+    db.query(
+      "select creation_error_code, creation_attempted_at is not null as attempted from beluga_visits where master_id = $1",
+      [masterId],
+    );
+  expect((await read()).rows).toEqual([{ creation_error_code: null, attempted: false }]);
+
+  await db.exec("set role service_role");
+  try {
+    const diagnose = (reason: string) =>
+      db.query(
+        "update beluga_visits set creation_status = 'uncertain', creation_attempted_at = now(), creation_error_code = $2 where master_id = $1",
+        [masterId, reason],
+      );
+    await expect(diagnose("unfiltered vendor response")).rejects.toThrow(/check constraint/);
+    await diagnose("timeout");
+    expect((await read()).rows).toEqual([{ creation_error_code: "timeout", attempted: true }]);
+  } finally {
+    await db.exec("reset role");
+  }
+
+  for (const role of ["anon", "authenticated"]) {
+    await db.exec("set role " + role);
+    try {
+      await expect(read()).rejects.toThrow(/permission denied/i);
+    } finally {
+      await db.exec("reset role");
+    }
+  }
 });
 
 it("claims a paid staging visit once, validates the operator and account, and uses only recorded cancellation evidence for emails", async () => {

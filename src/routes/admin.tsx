@@ -65,7 +65,7 @@ function AdminLayout() {
                 to={to}
                 preload={false}
                 activeOptions={{ exact: true }}
-                className="border-b-2 border-transparent px-1 py-3 text-sm font-medium text-burgundy-deep"
+                className="border-b-2 border-transparent px-1 py-3 text-sm font-medium whitespace-nowrap text-burgundy-deep"
                 activeProps={{ className: "border-burgundy font-semibold", "aria-current": "page" }}
               >
                 {label}
