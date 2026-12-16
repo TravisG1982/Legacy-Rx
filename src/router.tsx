@@ -18,7 +18,7 @@ export const getRouter = () => {
     scrollRestoration: true,
     defaultPendingComponent: PageLoading,
     defaultPendingMs: 200,
-    defaultPendingMinMs: 150,
+    defaultPendingMinMs: 0,
     defaultPreloadStaleTime: 0,
     rewrite: {
       input: ({ url }) => {

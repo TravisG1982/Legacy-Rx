@@ -11,6 +11,8 @@ export function TrustBadges({ variant = "default" }: Props) {
         loading="lazy"
         decoding="async"
         src={hipaaLogo}
+        width={420}
+        height={303}
         alt="HIPAA Compliant"
         style={{
           height: 64,
@@ -29,6 +31,8 @@ export function TrustBadges({ variant = "default" }: Props) {
           loading="lazy"
           decoding="async"
           src={legitScriptLogo}
+          width={292}
+          height={316}
           alt="LegitScript Certified"
           style={{ height: 64, width: "auto", display: "block" }}
         />

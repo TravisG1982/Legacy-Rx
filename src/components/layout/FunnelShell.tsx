@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { Wordmark } from "../Brand";
-import { OrderHelp } from "@/features/orders/OrderHelp";
 import { LoadingState } from "../PageLoading";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useFromPrices } from "@/features/catalog/use-live-prices";
@@ -43,7 +42,6 @@ export function FunnelShell({
         {title && <h2 className="qcard-title">{title}</h2>}
         {children}
       </div>
-      <OrderHelp />
       {!hideTrust && (
         <div className="trust-icons">
           <div>

@@ -1,4 +1,4 @@
-import type { AdminStatus } from "./admin-access.server";
+import { hasAdminPermission, type AdminStatus } from "./admin-policy";
 
 const sections = [
   { to: "/admin/orders", label: "Orders", permission: "view_orders" },
@@ -14,8 +14,10 @@ export function isAdminSectionPath(path: string | null): path is AdminSectionPat
 }
 
 export function allowedAdminSections(admin: AdminStatus) {
-  if (admin.state !== "ready") return [];
-  return sections.filter(({ permission }) =>
-    permission === "manage_staff" ? admin.role === "owner" : admin.permissions?.[permission],
-  );
+  return sections.filter(({ permission }) => hasAdminPermission(admin, permission));
+}
+
+export function canViewAdminSection(admin: AdminStatus | undefined, path: AdminSectionPath) {
+  const section = sections.find(({ to }) => to === path);
+  return section !== undefined && hasAdminPermission(admin, section.permission);
 }

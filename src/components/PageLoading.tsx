@@ -1,5 +1,4 @@
 import type { ReactNode } from "react";
-import { Skeleton } from "@/components/ui/skeleton";
 
 export function LoadingState({
   label,
@@ -22,13 +21,8 @@ export function LoadingState({
 
 export function PageLoading() {
   return (
-    <div className="container-lx py-8 sm:py-10">
-      <LoadingState label="Loading page" className="co-box space-y-4">
-        <Skeleton className="h-7 w-40" />
-        <Skeleton className="h-4 w-2/3" />
-        <Skeleton className="h-12" />
-        <Skeleton className="h-12" />
-      </LoadingState>
-    </div>
+    <p role="status" className="lx-muted container-lx py-8 text-sm sm:py-10">
+      Loading page…
+    </p>
   );
 }

@@ -1,7 +1,16 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Eye, EyeOff } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { LoadingState } from "@/components/PageLoading";
+import { Skeleton } from "@/components/ui/skeleton";
 import { supabase } from "@/integrations/supabase/client";
-import { authRedirectUrl, cancelAuthCallbackPending, consumeAuthReturn, markAuthCallbackPending, prepareAuthReturn } from "@/features/auth/auth-return";
+import {
+  authRedirectUrl,
+  cancelAuthCallbackPending,
+  consumeAuthReturn,
+  markAuthCallbackPending,
+  prepareAuthReturn,
+} from "@/features/auth/auth-return";
 
 export const Route = createFileRoute("/auth")({
   head: () => ({
@@ -21,19 +30,31 @@ export const Route = createFileRoute("/auth")({
   component: AuthPage,
 });
 
+function AuthFrame({ children }: { children: ReactNode }) {
+  return (
+    <div className="mx-auto my-[60px] w-full max-w-[420px] px-4">
+      <div className="co-box" style={{ padding: 28 }}>
+        <div className="relative">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 function AuthPage() {
   const navigate = useNavigate();
   const redirected = useRef(false);
   const [mode, setMode] = useState<"in" | "up">("in");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
   const finishSignIn = useCallback(() => {
     if (redirected.current) return;
     redirected.current = true;
-    void navigate({ href: consumeAuthReturn(window.sessionStorage) });
+    void navigate({ href: consumeAuthReturn(window.sessionStorage), replace: true });
   }, [navigate]);
 
   useEffect(() => {
@@ -43,6 +64,7 @@ function AuthPage() {
       new URLSearchParams(window.location.hash.slice(1)).get("error_description");
     if (error) {
       setMsg(error);
+      setCheckingSession(false);
       return;
     }
 
@@ -50,10 +72,12 @@ function AuthPage() {
     void supabase.auth
       .getUser()
       .then(({ data }) => {
-        if (active && data.user) finishSignIn();
+        if (!active) return;
+        if (data.user) finishSignIn();
+        else setCheckingSession(false);
       })
       .catch(() => {
-        // A missing or expired session leaves the sign-in form available.
+        if (active) setCheckingSession(false);
       });
     return () => {
       active = false;
@@ -62,6 +86,7 @@ function AuthPage() {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
+    setShowPassword(false);
     setBusy(true);
     setMsg(null);
     try {
@@ -109,8 +134,8 @@ function AuthPage() {
   }
 
   return (
-    <div style={{ maxWidth: 420, margin: "60px auto", padding: "0 16px" }}>
-      <div className="co-box" style={{ padding: 28 }}>
+    <AuthFrame>
+      <div className={checkingSession ? "invisible" : undefined} inert={checkingSession}>
         <h1 style={{ fontSize: "1.5rem", margin: "0 0 6px" }}>
           {mode === "in" ? "Sign in" : "Create account"}
         </h1>
@@ -147,21 +172,42 @@ function AuthPage() {
           </div>
           <div className="field">
             <label htmlFor="auth-password">Password</label>
-            <input
-              id="auth-password"
-              type="password"
-              required
-              minLength={8}
-              autoComplete={mode === "in" ? "current-password" : "new-password"}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
+            <div className="auth-password">
+              <input
+                id="auth-password"
+                type={showPassword ? "text" : "password"}
+                required
+                minLength={8}
+                placeholder="••••••••"
+                autoComplete={mode === "in" ? "current-password" : "new-password"}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+              <button
+                type="button"
+                className="auth-password-toggle"
+                aria-label={showPassword ? "Hide password" : "Show password"}
+                aria-controls="auth-password"
+                disabled={busy}
+                onClick={() => setShowPassword((visible) => !visible)}
+              >
+                {showPassword ? (
+                  <EyeOff size={18} aria-hidden="true" />
+                ) : (
+                  <Eye size={18} aria-hidden="true" />
+                )}
+              </button>
+            </div>
           </div>
           <button className="btn btn-primary" disabled={busy}>
             {busy ? "Please wait..." : mode === "in" ? "Sign in" : "Create account"}
           </button>
         </form>
-        {msg && <p role="status" style={{ marginTop: 12, fontSize: ".9rem" }}>{msg}</p>}
+        {msg && (
+          <p role="status" style={{ marginTop: 12, fontSize: ".9rem" }}>
+            {msg}
+          </p>
+        )}
         <button
           type="button"
           className="lx-muted"
@@ -170,13 +216,28 @@ function AuthPage() {
             background: "none",
             border: 0,
             textDecoration: "underline",
-            cursor: "pointer",
           }}
-          onClick={() => setMode(mode === "in" ? "up" : "in")}
+          disabled={busy}
+          onClick={() => {
+            setShowPassword(false);
+            setMode(mode === "in" ? "up" : "in");
+          }}
         >
           {mode === "in" ? "New here? Create an account" : "Have an account? Sign in"}
         </button>
       </div>
-    </div>
+      {checkingSession && (
+        <div className="absolute inset-0">
+          <LoadingState label="Checking your session" className="grid content-start gap-4">
+            <Skeleton className="h-7 w-32" />
+            <Skeleton className="h-9 w-4/5" />
+            <Skeleton className="h-14 rounded-full" />
+            <Skeleton className="h-12" />
+            <Skeleton className="h-12" />
+            <Skeleton className="h-14 rounded-full" />
+          </LoadingState>
+        </div>
+      )}
+    </AuthFrame>
   );
 }

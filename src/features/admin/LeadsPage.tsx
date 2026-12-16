@@ -2,11 +2,15 @@ import { getRouteApi, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useMemo, useState } from "react";
 import { format } from "date-fns";
+import { Search } from "lucide-react";
 import type { DateRange } from "react-day-picker";
 import { Calendar } from "@/components/ui/calendar";
+import { Input } from "@/components/ui/input";
 import { authorizeLeadExport, deleteFunnelLeads, listFunnelLeads } from "@/features/leads/leads.functions";
 import { ABANDONED_STAGES, STAGE_LABELS, type LeadRow } from "@/features/leads/leads-types";
+import { hasAdminPermission } from "./admin-policy";
 
+const adminRoute = getRouteApi("/admin");
 const route = getRouteApi("/admin/leads");
 
 type Preset =
@@ -187,13 +191,13 @@ function Badge({
 }
 
 export function LeadsPage() {
-  const { admin } = route.useRouteContext();
+  const admin = adminRoute.useLoaderData();
   const data = route.useLoaderData();
   if (!data) return <p>Lead access is not assigned to this account.</p>;
   return (
     <>
       <h1 className="text-2xl font-semibold">Leads</h1>
-      <LeadsDashboard leads={data.leads} canDelete={admin.permissions?.delete_leads === true} />
+      <LeadsDashboard leads={data.leads} canDelete={hasAdminPermission(admin, "delete_leads")} />
     </>
   );
 }
@@ -459,22 +463,22 @@ function LeadsDashboard({
             </span>
           )}
         </strong>
-        <div
-          style={{
-            display: "flex",
-            gap: 10,
-            alignItems: "center",
-            flexWrap: "wrap",
-            position: "relative",
-          }}
-        >
-          <input
-            aria-label="Search leads by name or email"
-            placeholder="Search name or email"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            style={{ minWidth: 220 }}
-          />
+        <div className="relative flex w-full min-w-0 max-w-full flex-wrap items-center gap-2.5 xl:w-auto">
+          <div className="relative w-full sm:w-60">
+            <Search
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1/2 left-4 size-4 -translate-y-1/2 text-muted-foreground"
+            />
+            <Input
+              type="search"
+              aria-label="Search leads by name or email"
+              autoComplete="off"
+              placeholder="Search name or email"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              className="h-14 rounded-full border-primary/40 bg-white pr-4 pl-11 shadow-none focus-visible:ring-2 focus-visible:ring-offset-2"
+            />
+          </div>
           <button
             type="button"
             className={salesOnly ? "btn btn-primary" : "btn btn-ghost"}

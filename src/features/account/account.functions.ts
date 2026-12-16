@@ -13,19 +13,23 @@ export const getMyAccount = createServerFn({ method: "GET" })
     const { verifiedAccountEmail, sameVerifiedEmail } = await import("./account-access.server");
     const userId = context.userId;
     const email = await verifiedAccountEmail(userId);
-    // Orders are matched by the verified account email (checkout doesn't require sign-in).
+    const { readAdminAssignment } = await import("@/features/admin/admin-access.server");
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const linkedOrders = await supabaseAdmin
-      .from("order_overviews")
-      .select(
-        `id,environment,order_number,product_name,total,status,created_at,email,full_refund_requested,${orderProgressColumns}`,
-      )
-      .eq("user_id", userId)
-      .ilike("email", emailPattern(email))
-      .neq("environment", "stripe_test")
-      .neq("status", "pending_payment")
-      .order("created_at", { ascending: false })
-      .limit(50);
+    // Orders are matched by the verified account email (checkout doesn't require sign-in).
+    const [linkedOrders, hasAdminRole] = await Promise.all([
+      supabaseAdmin
+        .from("order_overviews")
+        .select(
+          `id,environment,order_number,product_name,total,status,created_at,email,full_refund_requested,${orderProgressColumns}`,
+        )
+        .eq("user_id", userId)
+        .ilike("email", emailPattern(email))
+        .neq("environment", "stripe_test")
+        .neq("status", "pending_payment")
+        .order("created_at", { ascending: false })
+        .limit(50),
+      readAdminAssignment(userId).then(Boolean, () => false),
+    ]);
     if (linkedOrders.error) throw new Error("Could not load your orders.");
     const orders = (linkedOrders.data ?? [])
       .filter((order) => sameVerifiedEmail(order.email, email))
@@ -49,7 +53,7 @@ export const getMyAccount = createServerFn({ method: "GET" })
             ? id
             : null,
       }));
-    return { email, orders };
+    return { email, orders, hasAdminRole };
   });
 
 export const getMyOrderReceipt = createServerFn({ method: "POST" })

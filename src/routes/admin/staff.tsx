@@ -1,6 +1,8 @@
 import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState, type FormEvent } from "react";
+import { canViewAdminSection } from "@/features/admin/admin-navigation";
+import { adminSectionPending } from "@/features/admin/admin-pending-options";
 import {
   changeAdminStaff,
   listAdminStaff,
@@ -29,8 +31,11 @@ const noPermissions: PermissionFlags = {
 const permissionKeys = Object.keys(permissionLabels) as AdminPermission[];
 
 export const Route = createFileRoute("/admin/staff")({
-  loader: ({ context: { admin } }) =>
-    admin.state === "ready" && admin.role === "owner" ? listAdminStaff() : null,
+  ...adminSectionPending,
+  loader: async ({ parentMatchPromise }) => {
+    const admin = (await parentMatchPromise).loaderData;
+    return canViewAdminSection(admin, "/admin/staff") ? listAdminStaff() : null;
+  },
   component: StaffPage,
   errorComponent: () => <p role="alert">Could not load staff access. Please reload the page.</p>,
 });

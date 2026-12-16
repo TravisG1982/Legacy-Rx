@@ -625,15 +625,22 @@ describe("direct admin server functions", () => {
     fixture.aal = "aal1";
     for (const name of Object.keys(handlers) as Array<keyof typeof handlers>) {
       const res = await call(name);
-      if (name === "getAdminStatus") expect(outcome(res).state).toBe("mfa_required");
-      else expect(res.error).toBeTruthy();
+      if (name === "getAdminStatus") {
+        expect(outcome(res)).toMatchObject({
+          state: "mfa_required",
+          hasVerifiedAuthenticator: true,
+        });
+      } else expect(res.error).toBeTruthy();
     }
     expect(fixture.deleted).toEqual([]);
   });
 
   it("denies a stale aal2 token after its TOTP factor is removed", async () => {
     fixture.factors = [];
-    expect(outcome(await call("getAdminStatus")).state).toBe("mfa_required");
+    expect(outcome(await call("getAdminStatus"))).toMatchObject({
+      state: "mfa_required",
+      hasVerifiedAuthenticator: false,
+    });
     expect((await call("listFunnelLeads")).error).toBeTruthy();
     expect(fixture.audit.at(-1)?.result).toBe("denied");
   });

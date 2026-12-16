@@ -64,9 +64,16 @@ export function AdminOrderSummary({
       className="mb-5 rounded-lg border border-line bg-white p-4"
       aria-labelledby="order-summary"
     >
-      <h2 id="order-summary" className="mb-3 text-lg font-semibold">
-        Order summary
-      </h2>
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <h2 id="order-summary" className="m-0 text-lg font-semibold">
+          Order summary
+        </h2>
+        {busy && (
+          <span role="status" className="lx-muted text-sm">
+            Updating…
+          </span>
+        )}
+      </div>
       <form className="flex flex-wrap items-end gap-3" onSubmit={submit}>
         {(
           [
@@ -111,17 +118,12 @@ export function AdminOrderSummary({
           Apply dates
         </button>
       </form>
-      {busy && (
-        <p role="status" className="mt-3 text-sm">
-          Loading summary…
-        </p>
-      )}
       {!busy && !summary && (
         <p role="alert" className="mt-3 text-sm">
           Could not load the summary. Please try again.
         </p>
       )}
-      {!busy && summary && (
+      {summary && (
         <>
           <p className="mt-4 text-sm lx-muted">
             {result.period.from} to {result.period.through} (ET)
