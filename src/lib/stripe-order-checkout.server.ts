@@ -28,7 +28,7 @@ export async function loadStripeOrderPayment(orderId: string, mode: StripeMode, 
 export type StripeOrderPayment = Awaited<ReturnType<typeof loadStripeOrderPayment>>;
 
 export async function loadStripeCheckoutProgress(orderId: string, mode: StripeMode) {
-  const { data, error } = await supabaseAdmin
+  const progress = supabaseAdmin
     .from("order_overviews")
     .select(
       "payment_status,refund_status,refunded_amount_cents,refund_failed,cancellation_requested",
@@ -36,8 +36,23 @@ export async function loadStripeCheckoutProgress(orderId: string, mode: StripeMo
     .eq("id", orderId)
     .eq("environment", `stripe_${mode}`)
     .single();
-  if (error || !data?.payment_status) throw new Error("Order status is unavailable.");
-  return data;
+  const cancellation =
+    mode === "test"
+      ? supabaseAdmin
+          .from("sandbox_beluga_cancellations")
+          .select("outcome")
+          .eq("order_id", orderId)
+          .maybeSingle()
+      : null;
+  const [{ data, error }, sandboxCancellation] = await Promise.all([progress, cancellation]);
+  if (error || !data?.payment_status || sandboxCancellation?.error)
+    throw new Error("Order status is unavailable.");
+  const outcome = sandboxCancellation?.data?.outcome;
+  return {
+    ...data,
+    cancellation_requested: data.cancellation_requested || Boolean(outcome),
+    cancellation_review_required: outcome === "uncertain" || outcome === "resolved",
+  };
 }
 
 export async function loadCheckoutForViewer(

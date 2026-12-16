@@ -19,8 +19,9 @@ import { Toaster } from "../components/ui/sonner";
 import { purgeLegacyPromo } from "../lib/funnel-store";
 
 import { purgeLegacyTrackingState } from "../lib/analytics-consent";
+import { publicSiteOrigin } from "../lib/site-url";
 
-const siteUrl = (import.meta.env.VITE_SITE_URL || "https://legacyrx.net").replace(/\/$/, "");
+const siteUrl = publicSiteOrigin(import.meta.env.VITE_SITE_URL);
 
 function NotFoundComponent() {
   return (

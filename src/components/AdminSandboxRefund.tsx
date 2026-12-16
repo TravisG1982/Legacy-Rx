@@ -1,6 +1,7 @@
 import { useServerFn } from "@tanstack/react-start";
 import { useRef, useState, type FormEvent } from "react";
 import {
+  cancelAdminSandboxOrder,
   closeAdminSandboxRefund,
   getAdminSandboxRefund,
   submitAdminSandboxRefund,
@@ -9,6 +10,8 @@ import { orderMoney } from "@/lib/order-progress";
 
 type Payment = Awaited<ReturnType<typeof getAdminSandboxRefund>>;
 type Refund = { id: string; amountCents: number };
+type Confirmation = { action: "refund"; refund: Refund } | { action: "close" | "cancel" };
+type Notice = { message: string; error: boolean };
 
 const refundNotices = {
   succeeded: { message: "Sandbox refund confirmed.", error: false },
@@ -33,27 +36,38 @@ export function AdminSandboxRefund({
   const getRefund = useServerFn(getAdminSandboxRefund);
   const submitRefund = useServerFn(submitAdminSandboxRefund);
   const closeRefund = useServerFn(closeAdminSandboxRefund);
+  const cancelOrder = useServerFn(cancelAdminSandboxOrder);
   const [payment, setPayment] = useState<Payment>();
-  const [confirmation, setConfirmation] = useState<Refund>();
-  const [confirmClose, setConfirmClose] = useState(false);
+  const [confirmation, setConfirmation] = useState<Confirmation>();
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ message: string; error: boolean }>();
+  const [notice, setNotice] = useState<Notice>();
   const inFlight = useRef(false);
 
-  async function load() {
+  async function refreshPayment(
+    action?: () => Promise<Notice | undefined>,
+    failure = "Could not load this Sandbox payment.",
+  ) {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
     setNotice(undefined);
     setConfirmation(undefined);
-    setConfirmClose(false);
     setAmount("");
+    let result: Notice | undefined;
     try {
+      result = await action?.();
       setPayment(await getRefund({ data: { orderId } }));
+      if (action) await onRefund();
+      setNotice(result);
     } catch {
       setPayment(undefined);
-      setNotice({ message: "Could not load this Sandbox payment.", error: true });
+      setNotice({
+        message: result
+          ? `${result.message} Reload payment details to refresh the balance.`
+          : failure,
+        error: true,
+      });
     } finally {
       inFlight.current = false;
       setBusy(false);
@@ -69,17 +83,12 @@ export function AdminSandboxRefund({
       return;
     }
     setNotice(undefined);
-    setConfirmation({ id: window.crypto.randomUUID(), amountCents });
+    setConfirmation({ action: "refund", refund: { id: window.crypto.randomUUID(), amountCents } });
   }
 
-  async function processRefund(refund: Refund, action: "submit" | "close") {
-    if (!payment || inFlight.current) return;
-    inFlight.current = true;
-    setBusy(true);
-    setConfirmation(undefined);
-    setConfirmClose(false);
-    setNotice(undefined);
-    try {
+  function processRefund(refund: Refund, action: "submit" | "close") {
+    if (!payment) return;
+    return refreshPayment(async () => {
       const status =
         action === "close"
           ? await closeRefund({ data: { orderId, requestId: refund.id, reviewedInStripe: true } })
@@ -91,33 +100,37 @@ export function AdminSandboxRefund({
                 expectedAvailableCents: payment.availableCents,
               },
             });
-      setAmount("");
-      setPayment(await getRefund({ data: { orderId } }));
-      await onRefund();
-      setNotice(refundNotices[status]);
-    } catch {
-      setPayment(undefined);
-      setNotice({
-        message:
-          "Could not verify this refund. Check the Stripe Dashboard and reload refund details.",
-        error: true,
-      });
-    } finally {
-      inFlight.current = false;
-      setBusy(false);
-    }
+      return refundNotices[status];
+    }, "Could not verify this refund. Check the Stripe Dashboard and reload refund details.");
+  }
+
+  function processCancellation() {
+    return refreshPayment(async () => {
+      const result = await cancelOrder({ data: { orderId, confirmed: true } });
+      if (result.outcome === "canceled") return refundNotices[result.refund];
+      if (result.outcome === "unavailable")
+        return {
+          message: "This order is no longer eligible for Sandbox cancellation.",
+          error: true,
+        };
+    }, "Could not verify the cancellation or refund. Reload payment details.");
   }
 
   return (
     <div className="min-w-56 space-y-2">
       {!payment ? (
-        <button type="button" className="btn btn-ghost" onClick={() => void load()} disabled={busy}>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={() => void refreshPayment()}
+          disabled={busy}
+        >
           {busy ? "Loading…" : "Refund details"}
         </button>
       ) : payment.active ? (
         <>
           <p>Open request for {orderMoney.format(payment.active.amountCents / 100)}.</p>
-          {payment.active.canClose && confirmClose ? (
+          {payment.active.canClose && confirmation?.action === "close" ? (
             <>
               <p>
                 Confirm in the Stripe Sandbox Dashboard that this request did not create a refund.
@@ -143,7 +156,7 @@ export function AdminSandboxRefund({
                   type="button"
                   className="btn btn-ghost"
                   disabled={busy}
-                  onClick={() => setConfirmClose(false)}
+                  onClick={() => setConfirmation(undefined)}
                 >
                   Back
                 </button>
@@ -166,7 +179,7 @@ export function AdminSandboxRefund({
                   type="button"
                   className="btn btn-ghost"
                   disabled={busy}
-                  onClick={() => setConfirmClose(true)}
+                  onClick={() => setConfirmation({ action: "close" })}
                 >
                   Close reviewed request
                 </button>
@@ -174,20 +187,45 @@ export function AdminSandboxRefund({
             </div>
           )}
         </>
-      ) : confirmation ? (
+      ) : confirmation?.action === "refund" ? (
         <>
           <p>
-            Refund {orderMoney.format(confirmation.amountCents / 100)} to the original Sandbox
-            payment?
+            Refund {orderMoney.format(confirmation.refund.amountCents / 100)} to the original
+            Sandbox payment?
           </p>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
               className="btn btn-primary"
               disabled={busy}
-              onClick={() => void processRefund(confirmation, "submit")}
+              onClick={() => void processRefund(confirmation.refund, "submit")}
             >
               Confirm refund
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={busy}
+              onClick={() => setConfirmation(undefined)}
+            >
+              Back
+            </button>
+          </div>
+        </>
+      ) : confirmation?.action === "cancel" ? (
+        <>
+          <p>
+            Cancel this Beluga staging visit? A confirmed cancellation before provider review
+            triggers a full Sandbox refund.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => void processCancellation()}
+            >
+              Confirm cancellation
             </button>
             <button
               type="button"
@@ -229,6 +267,37 @@ export function AdminSandboxRefund({
         </form>
       ) : (
         <p>No refundable balance.</p>
+      )}
+      {payment?.cancellation === "ready" && !confirmation && (
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={busy}
+          onClick={() => setConfirmation({ action: "cancel" })}
+        >
+          Cancel Sandbox intake
+        </button>
+      )}
+      {payment?.cancellation === "uncertain" && (
+        <p>Beluga cancellation is unconfirmed. Review the visit before refunding.</p>
+      )}
+      {payment?.cancellation === "resolved" && (
+        <p>Beluga resolved the visit after provider engagement. Review the refund manually.</p>
+      )}
+      {payment?.cancellation === "canceled" && (
+        <>
+          <p>Beluga confirmed cancellation before provider review.</p>
+          {payment.canResumeCancellationRefund && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={busy}
+              onClick={() => void processCancellation()}
+            >
+              Check full Sandbox refund
+            </button>
+          )}
+        </>
       )}
       {notice && <p role={notice.error ? "alert" : "status"}>{notice.message}</p>}
     </div>

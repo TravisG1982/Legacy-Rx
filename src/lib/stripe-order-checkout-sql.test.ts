@@ -70,9 +70,13 @@ beforeAll(async () => {
     "20261215150000_record_stripe_order_refunds.sql",
     "20261215160000_admin_order_notes_and_export.sql",
     "20261215170000_admin_order_summary_and_sandbox_refunds.sql",
+    "20261216120000_sandbox_beluga_cancellations.sql",
+    "20261216130000_scope_checkout_intake_reminders.sql",
+    "20261216140000_allow_beluga_fulfillment_receipts.sql",
   ]) {
     await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
   }
+  await db.exec(readFileSync("scripts/qa-checkout-emails.sql", "utf8"));
 }, 30_000);
 afterAll(async () => {
   await db?.close();
@@ -91,6 +95,123 @@ it("reserves one order per assessment and gives fresh assessments their own orde
   await db.query(
     "insert into beluga_visits(master_id,environment,order_id) values('local-synthetic','test',$1)",
     [first],
+  );
+});
+
+it("claims a paid staging visit once, validates the operator and account, and uses only recorded cancellation evidence for emails", async () => {
+  const actor = "ec74de76-ec08-4b8f-ae0c-65d26d0abb9c";
+  const order = await reserve("sandbox-cancel");
+  const live = await reserve("sandbox-cancel-live", "live");
+  const masterId = "synthetic_cancellation_visit";
+  await apply(order);
+  await apply(live, { mode: "live" });
+  await db.query(
+    "insert into beluga_visits(master_id,environment,order_id,creation_status,beluga_created_at) values($1,'test',$2,'created',now())",
+    [masterId, order],
+  );
+  await db.query(
+    "insert into auth.users(id,email,email_confirmed_at) values($1,'sandbox-operator@example.test',now())",
+    [actor],
+  );
+  const claim = (id = order, account = ACCOUNT, canStart = true) =>
+    db.query<{ result: object }>("select claim_sandbox_beluga_cancellation($1,$2,$3,$4) result", [
+      actor,
+      id,
+      account,
+      canStart,
+    ]);
+  const emails = (id = order) =>
+    db.query<{ id: string; notification: string; attempts: number }>(
+      "select * from claim_sandbox_checkout_emails($1)",
+      [id],
+    );
+
+  await expect(claim()).rejects.toThrow(/permission/i);
+  await db.query("insert into admin_roles(user_id,role) values($1,'owner')", [actor]);
+  await expect(claim(live)).rejects.toThrow(/Sandbox/);
+  await expect(claim(order, "acct_foreign")).rejects.toThrow(/Sandbox/);
+  expect((await emails(live)).rows).toEqual([]);
+  expect((await claim(order, ACCOUNT, false)).rows).toEqual([{ result: { state: "unavailable" } }]);
+  expect((await claim()).rows).toEqual([{ result: { state: "claimed", masterId } }]);
+  expect((await claim()).rows).toEqual([{ result: { state: "uncertain" } }]);
+  await expect(
+    db.query("select claim_stripe_order_refund($1,$2,'test')", [order, ACCOUNT]),
+  ).rejects.toThrow(/confirm the beluga cancellation/i);
+  await expect(
+    db.query("select claim_admin_sandbox_refund($1,$2,$3,$4,5000,19900)", [
+      actor,
+      order,
+      ACCOUNT,
+      "e23e4f61-08d2-45c2-9419-f5b228ea29a8",
+    ]),
+  ).rejects.toThrow(/balance changed/i);
+  const payment = (await emails()).rows[0]!;
+  expect(payment).toMatchObject({ notification: "payment", attempts: 1 });
+  expect((await emails()).rows).toEqual([]);
+  await db.query("select finish_sandbox_checkout_email($1,1,'mailpit-paid')", [payment.id]);
+  await db.query("select save_sandbox_beluga_cancellation($1,$2,$3,'canceled')", [
+    actor,
+    order,
+    masterId,
+  ]);
+  expect((await claim(order, ACCOUNT, false)).rows).toEqual([{ result: { state: "canceled" } }]);
+  await db.query("select claim_stripe_order_refund($1,$2,'test')", [order, ACCOUNT]);
+  await db.query(
+    "select save_stripe_order_refund($1,$2,'test',$3,19900,'usd','re_sandbox_canceled','succeeded')",
+    [order, ACCOUNT, "pi_" + order],
+  );
+  const { rows: paymentDetails } = await db.query(
+    "select admin_sandbox_refund_payment($1,$2) as details",
+    [order, ACCOUNT],
+  );
+  expect(paymentDetails).toMatchObject([
+    {
+      details: { availableCents: 0, cancellation: "canceled", canResumeCancellationRefund: false },
+    },
+  ]);
+  const jobs = (await emails()).rows;
+  expect(jobs.map((job) => job.notification).sort()).toEqual([
+    "cancellation",
+    "refund:re_sandbox_canceled",
+  ]);
+  expect((await emails()).rows).toEqual([]);
+  const cancellation = jobs.find((job) => job.notification === "cancellation")!;
+  await db.query("select finish_sandbox_checkout_email($1,1)", [cancellation.id]);
+  await db.query("update sandbox_checkout_email_deliveries set next_attempt_at=now() where id=$1", [
+    cancellation.id,
+  ]);
+  expect((await emails()).rows).toEqual([{ ...cancellation, attempts: 2 }]);
+  await expect(
+    db.query("select finish_sandbox_checkout_email($1,1,'late')", [cancellation.id]),
+  ).rejects.toThrow(/no longer matches/);
+  await db.query("select finish_sandbox_checkout_email($1,2,'mailpit-canceled')", [
+    cancellation.id,
+  ]);
+  expect((await emails()).rows).toEqual([]);
+});
+
+it("only claims the current Sandbox reminder before any Beluga visit is reserved", async () => {
+  const order = await reserve("sandbox-email-reminder");
+  await apply(order);
+  await db.query(
+    "update stripe_order_checkout_events set received_at=now()-interval '8 days' where order_id=$1",
+    [order],
+  );
+  const jobs = await db.query<{ id: string; notification: string }>(
+    "select * from claim_sandbox_checkout_emails($1)",
+    [order],
+  );
+  expect(jobs.rows.map((job) => job.notification).sort()).toEqual(["payment", "reminder:7"]);
+  const reminder = jobs.rows.find((job) => job.notification === "reminder:7")!;
+  await db.query("update sandbox_checkout_email_deliveries set next_attempt_at=now() where id=$1", [
+    reminder.id,
+  ]);
+  await db.query(
+    "insert into beluga_visits(master_id,environment,order_id) values('synthetic_reminder_with_visit','test',$1)",
+    [order],
+  );
+  expect((await db.query("select * from claim_sandbox_checkout_emails($1)", [order])).rows).toEqual(
+    [],
   );
 });
 
@@ -391,7 +512,7 @@ it("closes a reviewed Sandbox reservation after 24 hours and accepts a late prov
   }
   await close();
   await close();
-  expect(await details()).toEqual({
+  expect(await details()).toMatchObject({
     payment: { availableCents: 19900, active: null, paymentIntent: "pi_" + order },
   });
   await expect(claim(request, 500)).rejects.toThrow(/closed/i);
@@ -521,7 +642,11 @@ async function paidOrderForReminder(key: string, paidHoursAgo: number, mode = "l
   return orderId;
 }
 
-async function intakeEvent(orderId: string, environment: "live" | "test", event: string) {
+async function receiveBelugaEvent(
+  orderId: string,
+  environment: "live" | "test",
+  payload: { event: string; orderId?: string },
+) {
   const masterId = environment + "_" + orderId;
   await db.query(
     "insert into beluga_visits(master_id, environment, order_id) values ($1, $2, $3)",
@@ -529,7 +654,7 @@ async function intakeEvent(orderId: string, environment: "live" | "test", event:
   );
   await db.query("select receive_beluga_webhook($1, $2::jsonb, $3)", [
     environment,
-    JSON.stringify({ masterId, event }),
+    JSON.stringify({ masterId, ...payload }),
     "a".repeat(64),
   ]);
 }
@@ -543,10 +668,10 @@ it("reports a same-mode cancellation request without reclassifying the order or 
       "select cancellation_requested, status, payment_status, refund_status from order_overviews where id = $1",
       [order],
     );
-  await intakeEvent(order, "test", "CONSULT_CANCELED");
+  await receiveBelugaEvent(order, "test", { event: "CONSULT_CANCELED" });
   expect((await progress()).rows[0]).toMatchObject({ cancellation_requested: false });
 
-  await intakeEvent(order, "live", "CONSULT_CANCELED");
+  await receiveBelugaEvent(order, "live", { event: "CONSULT_CANCELED" });
   expect((await progress()).rows[0]).toEqual({
     cancellation_requested: true,
     status: "paid",
@@ -612,10 +737,11 @@ it("ignores Sandbox, unpaid and closed orders and stops queued work after live i
   const canceled = await paidOrderForReminder("reminder-canceled", 30);
   const submitted = await paidOrderForReminder("reminder-submitted", 30);
   const stillDue = await paidOrderForReminder("reminder-still-due", 30);
-  await intakeEvent(canceled, "live", "CONSULT_CANCELED");
-  await intakeEvent(stillDue, "test", "FORM_SUBMITTED");
+  await receiveBelugaEvent(canceled, "live", { event: "CONSULT_CANCELED" });
+  await receiveBelugaEvent(stillDue, "test", { event: "FORM_SUBMITTED" });
+  await receiveBelugaEvent(stillDue, "live", { event: "PACKAGE_DELIVERED", orderId: "vendor_123" });
   await db.query("select queue_checkout_intake_reminders()");
-  await intakeEvent(submitted, "live", "FORM_SUBMITTED");
+  await receiveBelugaEvent(submitted, "live", { event: "FORM_SUBMITTED" });
   const orders = [
     sandbox,
     unpaid,

@@ -165,6 +165,19 @@ it("keeps a paid order visible but withholds its intake link after a cancellatio
   expect(mocks.visit).not.toHaveBeenCalled();
 });
 
+it("withholds the Sandbox refund shortcut while the staff cancellation requires review", async () => {
+  mocks.getProgress.mockResolvedValue({
+    ...paidProgress,
+    cancellation_requested: true,
+    cancellation_review_required: true,
+  });
+  expect((await read()).result).toMatchObject({
+    status: "paid",
+    cancellationRequested: true,
+    sandboxFullRefundAvailable: false,
+  });
+});
+
 it("reports a failed attempt alongside a confirmed partial refund and removes the full Sandbox refund action", async () => {
   expect((await read()).result).toMatchObject({ sandboxFullRefundAvailable: true });
   mocks.getProgress.mockResolvedValue({

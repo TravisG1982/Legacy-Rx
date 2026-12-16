@@ -15,10 +15,19 @@ const claimSchema = z.object({
 });
 
 const cents = z.number().int().min(0).max(2_147_483_647);
+export const sandboxCancellationState = z.enum([
+  "ready",
+  "unavailable",
+  "uncertain",
+  "canceled",
+  "resolved",
+]);
 const sandboxPaymentSchema = z.object({
   paymentIntent: z.string().nullable(),
   availableCents: cents,
   active: z.object({ id: z.string().uuid(), amountCents: cents, canClose: z.boolean() }).nullable(),
+  cancellation: sandboxCancellationState,
+  canResumeCancellationRefund: z.boolean(),
 });
 
 export async function loadAdminSandboxRefundPayment(orderId: string, accountId: string) {
@@ -165,7 +174,9 @@ export async function refundStripeOrder(account: StripePaymentAccount, orderId: 
   if (error) throw new Error("Only a confirmed payment can be refunded.");
 
   const payment = await loadStripeOrderPayment(orderId, mode);
-  if (payment.refund_status === "succeeded" || payment.refund_status === "failed") return;
+  if (payment.payment_status === "refunded") return "succeeded";
+  if (payment.refund_status === "succeeded" || payment.refund_status === "failed")
+    return payment.refund_status;
   const intent = payment.stripe_payment_intent_id;
   const requested = payment.refund_requested_at;
   if (!intent || !requested) throw new Error("The payment is unavailable for refund.");
@@ -196,4 +207,5 @@ export async function refundStripeOrder(account: StripePaymentAccount, orderId: 
     );
   }
   await saveStripeOrderRefund(account, orderId, refund);
+  return refundStatus(refund);
 }

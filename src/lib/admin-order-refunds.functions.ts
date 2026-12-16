@@ -14,6 +14,8 @@ const closeInput = orderInput.extend({
   reviewedInStripe: z.literal(true),
 });
 
+const cancelInput = orderInput.extend({ confirmed: z.literal(true) });
+
 export const getAdminSandboxRefund = createServerFn({ method: "POST" })
   .validator((input: z.input<typeof orderInput>) => input)
   .handler(async ({ data }) => {
@@ -22,6 +24,7 @@ export const getAdminSandboxRefund = createServerFn({ method: "POST" })
       await import("./admin-access.server");
     const { stripeWebhookConnection } = await import("./stripe-checkout-config.server");
     const { loadAdminSandboxRefundPayment } = await import("./stripe-order-refunds.server");
+    const { belugaApiConfigured } = await import("./beluga-api.server");
     setResponseHeader("Cache-Control", "no-store");
     const { userId } = await requireAdminAccess(
       "manage_order_refunds",
@@ -49,7 +52,48 @@ export const getAdminSandboxRefund = createServerFn({ method: "POST" })
       payment ? "success" : "failure",
     );
     if (!payment) throw new Error("Stripe Sandbox payment unavailable.");
-    return payment;
+    const cancellation =
+      payment.cancellation === "ready" && !belugaApiConfigured("test")
+        ? "unavailable"
+        : payment.cancellation;
+    return { ...payment, cancellation };
+  });
+
+export const cancelAdminSandboxOrder = createServerFn({ method: "POST" })
+  .validator((input: z.input<typeof cancelInput>) => input)
+  .handler(async ({ data }) => {
+    const { setResponseHeader } = await import("@tanstack/react-start/server");
+    const { requireAdminAccess, validateAdminInput, auditAdminAction } =
+      await import("./admin-access.server");
+    const { stripeWebhookConnection } = await import("./stripe-checkout-config.server");
+    const { cancelSandboxOrder } = await import("./sandbox-order-cancellation.server");
+    setResponseHeader("Cache-Control", "no-store");
+    const action = "cancel_sandbox_order";
+    const actor = await requireAdminAccess("manage_order_refunds", action, "order");
+    const { orderId } = await validateAdminInput(
+      actor.userId,
+      action,
+      "order",
+      data,
+      cancelInput.parse,
+    );
+    try {
+      const connection = stripeWebhookConnection();
+      if (connection?.mode !== "test") throw new Error("Stripe Sandbox is unavailable.");
+      return await cancelSandboxOrder(
+        {
+          stripe: connection.stripe,
+          mode: connection.mode,
+          accountId: await connection.accountId(),
+        },
+        { orderId, actorId: actor.userId },
+      );
+    } catch {
+      await auditAdminAction(actor.userId, action, "order", orderId, "failure");
+      throw new Error(
+        "Could not verify the cancellation or refund. Reload the Sandbox payment details.",
+      );
+    }
   });
 
 export const closeAdminSandboxRefund = createServerFn({ method: "POST" })
