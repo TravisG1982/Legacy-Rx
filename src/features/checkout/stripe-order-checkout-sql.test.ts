@@ -49,6 +49,14 @@ async function apply(
   return rows[0]!.status;
 }
 
+async function claimEmail(order: string, mode = "test") {
+  const { rows } = await db.query<{ id: string; kind: string; attempts: number; status: string }>(
+    "select * from claim_checkout_email($1,$2)",
+    [mode, order],
+  );
+  return rows[0];
+}
+
 beforeAll(async () => {
   db = new PGlite();
   await db.exec(`
@@ -75,10 +83,10 @@ beforeAll(async () => {
     "20261216130000_scope_checkout_intake_reminders.sql",
     "20261216140000_allow_beluga_fulfillment_receipts.sql",
     "20261216150000_beluga_visit_creation_diagnostics.sql",
+    "20261216160000_checkout_email_deliveries.sql",
   ]) {
     await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
   }
-  await db.exec(readFileSync("scripts/qa-checkout-emails.sql", "utf8"));
 }, 30_000);
 afterAll(async () => {
   await db?.close();
@@ -160,17 +168,12 @@ it("claims a paid staging visit once, validates the operator and account, and us
       account,
       canStart,
     ]);
-  const emails = (id = order) =>
-    db.query<{ id: string; notification: string; attempts: number }>(
-      "select * from claim_sandbox_checkout_emails($1)",
-      [id],
-    );
 
   await expect(claim()).rejects.toThrow(/permission/i);
   await db.query("insert into admin_roles(user_id,role) values($1,'owner')", [actor]);
   await expect(claim(live)).rejects.toThrow(/Sandbox/);
   await expect(claim(order, "acct_foreign")).rejects.toThrow(/Sandbox/);
-  expect((await emails(live)).rows).toEqual([]);
+  expect(await claimEmail(live)).toBeUndefined();
   expect((await claim(order, ACCOUNT, false)).rows).toEqual([{ result: { state: "unavailable" } }]);
   expect((await claim()).rows).toEqual([{ result: { state: "claimed", masterId } }]);
   expect((await claim()).rows).toEqual([{ result: { state: "uncertain" } }]);
@@ -185,10 +188,10 @@ it("claims a paid staging visit once, validates the operator and account, and us
       "e23e4f61-08d2-45c2-9419-f5b228ea29a8",
     ]),
   ).rejects.toThrow(/balance changed/i);
-  const payment = (await emails()).rows[0]!;
-  expect(payment).toMatchObject({ notification: "payment", attempts: 1 });
-  expect((await emails()).rows).toEqual([]);
-  await db.query("select finish_sandbox_checkout_email($1,1,'mailpit-paid')", [payment.id]);
+  const payment = (await claimEmail(order))!;
+  expect(payment).toMatchObject({ kind: "payment", attempts: 1, status: "sending" });
+  expect(await claimEmail(order)).toBeUndefined();
+  await db.query("select finish_checkout_email($1,1,'accepted','mailpit-paid')", [payment.id]);
   await db.query("select save_sandbox_beluga_cancellation($1,$2,$3,'canceled')", [
     actor,
     order,
@@ -209,50 +212,98 @@ it("claims a paid staging visit once, validates the operator and account, and us
       details: { availableCents: 0, cancellation: "canceled", canResumeCancellationRefund: false },
     },
   ]);
-  const jobs = (await emails()).rows;
-  expect(jobs.map((job) => job.notification).sort()).toEqual([
-    "cancellation",
-    "refund:re_sandbox_canceled",
-  ]);
-  expect((await emails()).rows).toEqual([]);
-  const cancellation = jobs.find((job) => job.notification === "cancellation")!;
-  await db.query("select finish_sandbox_checkout_email($1,1)", [cancellation.id]);
-  await db.query("update sandbox_checkout_email_deliveries set next_attempt_at=now() where id=$1", [
+  const jobs = [await claimEmail(order), await claimEmail(order)];
+  expect(jobs.map((job) => job?.kind).sort()).toEqual(["cancellation", "refund"]);
+  expect(await claimEmail(order)).toBeUndefined();
+  const cancellation = jobs.find((job) => job?.kind === "cancellation")!;
+  await db.query("select finish_checkout_email($1,1,'not_sent')", [cancellation.id]);
+  expect(await claimEmail(order)).toBeUndefined();
+  await db.query("update checkout_email_deliveries set available_at=now() where id=$1", [
     cancellation.id,
   ]);
-  expect((await emails()).rows).toEqual([{ ...cancellation, attempts: 2 }]);
+  expect(await claimEmail(order)).toEqual({ ...cancellation, attempts: 2 });
   await expect(
-    db.query("select finish_sandbox_checkout_email($1,1,'late')", [cancellation.id]),
+    db.query("select finish_checkout_email($1,1,'accepted','late')", [cancellation.id]),
   ).rejects.toThrow(/no longer matches/);
-  await db.query("select finish_sandbox_checkout_email($1,2,'mailpit-canceled')", [
+  await db.query("select finish_checkout_email($1,2,'accepted','mailpit-canceled')", [
     cancellation.id,
   ]);
-  expect((await emails()).rows).toEqual([]);
+  expect(await claimEmail(order)).toBeUndefined();
 });
 
-it("only claims the current Sandbox reminder before any Beluga visit is reserved", async () => {
-  const order = await reserve("sandbox-email-reminder");
-  await apply(order);
+it("rechecks the queued reminder before sending and records a successful reminder", async () => {
+  const order = await paidOrderForReminder("checkout-email-reminder", 192);
+  const stillEligible = await paidOrderForReminder("checkout-email-reminder-active", 192);
+  await db.query("select queue_checkout_intake_reminders()");
   await db.query(
-    "update stripe_order_checkout_events set received_at=now()-interval '8 days' where order_id=$1",
+    "insert into beluga_visits(master_id,environment,order_id) values('synthetic_reminder_with_visit','live',$1)",
     [order],
   );
-  const jobs = await db.query<{ id: string; notification: string }>(
-    "select * from claim_sandbox_checkout_emails($1)",
-    [order],
-  );
-  expect(jobs.rows.map((job) => job.notification).sort()).toEqual(["payment", "reminder:7"]);
-  const reminder = jobs.rows.find((job) => job.notification === "reminder:7")!;
-  await db.query("update sandbox_checkout_email_deliveries set next_attempt_at=now() where id=$1", [
-    reminder.id,
+  expect(await claimEmail(order, "live")).toMatchObject({ kind: "payment" });
+  expect(await claimEmail(order, "live")).toMatchObject({
+    kind: "reminder",
+    status: "skipped",
+    recipient: null,
+    attempts: 0,
+  });
+  expect(await claimEmail(stillEligible, "live")).toMatchObject({ kind: "payment" });
+  const reminder = await claimEmail(stillEligible, "live");
+  expect(reminder).toMatchObject({ kind: "reminder", status: "sending", attempts: 1 });
+  await db.query("select finish_checkout_email($1,1,'accepted','mailpit-reminder')", [
+    reminder!.id,
   ]);
-  await db.query(
-    "insert into beluga_visits(master_id,environment,order_id) values('synthetic_reminder_with_visit','test',$1)",
-    [order],
+  expect(
+    (
+      await db.query(
+        "select sent_at is not null as sent from checkout_intake_reminders where order_id=$1",
+        [stillEligible],
+      )
+    ).rows,
+  ).toEqual([{ sent: true }]);
+});
+
+it("sends one payment email after concurrent webhook delivery and keeps abandoned attempts for review", async () => {
+  const order = await reserve("checkout-email-concurrent");
+  await Promise.all([apply(order), apply(order)]);
+  const claims = await Promise.all([claimEmail(order), claimEmail(order)]);
+  const job = claims.find(Boolean)!;
+  expect(claims.filter(Boolean)).toHaveLength(1);
+  await db.query("update checkout_email_deliveries set available_at=now() where id=$1", [job.id]);
+  expect(await claimEmail(order)).toBeUndefined();
+  expect(
+    (
+      await db.query("select status,last_error from checkout_email_deliveries where id=$1", [
+        job.id,
+      ])
+    ).rows,
+  ).toEqual([{ status: "uncertain", last_error: "attempt_expired" }]);
+  await db.query("select finish_checkout_email($1,1,'accepted','late-provider-confirmation')", [
+    job.id,
+  ]);
+  expect(await claimEmail(order)).toBeUndefined();
+});
+
+it("reconciles an unconfirmed delivery and accepts an identical acknowledgement once", async () => {
+  const order = await reserve("checkout-email-reconcile");
+  await apply(order);
+  const job = (await claimEmail(order))!;
+  await db.query("select finish_checkout_email($1,1,'unconfirmed')", [job.id]);
+  expect(await claimEmail(order)).toBeUndefined();
+  const acknowledge = (messageId: string) =>
+    db.query("select finish_checkout_email($1,1,'accepted',$2)", [job.id, messageId]);
+  await acknowledge("provider-confirmed");
+  await expect(acknowledge("provider-confirmed")).resolves.toBeDefined();
+  await expect(acknowledge("different-receipt")).rejects.toThrow(/no longer matches/);
+  expect(await claimEmail(order)).toBeUndefined();
+});
+
+it("keeps checkout email jobs and claim and finish functions private", async () => {
+  const { rows } = await db.query(
+    `select has_table_privilege('authenticated','public.checkout_email_deliveries','select') as read,
+      has_function_privilege('anon','public.claim_checkout_email(text,uuid)','execute') as claim,
+      has_function_privilege('authenticated','public.finish_checkout_email(uuid,integer,text,text)','execute') as finish`,
   );
-  expect((await db.query("select * from claim_sandbox_checkout_emails($1)", [order])).rows).toEqual(
-    [],
-  );
+  expect(rows).toEqual([{ read: false, claim: false, finish: false }]);
 });
 
 it("records signed-event effects once, checks the amount and preserves a paid order after a late expiration", async () => {
@@ -385,6 +436,14 @@ it("records multiple partial refunds once and preserves the paid state until ful
     payment_status: "refunded",
     refunded_amount_cents: 19900,
   });
+  expect(
+    (
+      await db.query(
+        "select source_key from checkout_email_deliveries where order_id=$1 and kind='refund' order by source_key",
+        [order],
+      )
+    ).rows,
+  ).toEqual([{ source_key: "re_partial_first" }, { source_key: "re_partial_second" }]);
 });
 
 it("keeps notes internal, audits one retried write, and exports only matching safe data", async () => {

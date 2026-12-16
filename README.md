@@ -23,4 +23,13 @@ Keep server-only modules in `*.server.ts` and TanStack server functions in `*.fu
 
 ## Local checks
 
-Run `npx tsc --noEmit`, `npx vitest run` and `npm run build` from the repository root. Checkout email QA uses the local [Mailpit command and SQL fixture](scripts).
+Run `npx tsc --noEmit`, `npx vitest run` and `npm run build` from the repository root.
+
+For checkout emails, apply the application migrations to local Supabase and set
+`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and `VITE_SITE_URL` for the local stack. Run
+`npm run qa:checkout-email -- --order-id <local-sandbox-order-id>` to dispatch its queued messages
+to local Mailpit. Pass `--mailpit` for a different local Mailpit port.
+
+Repeat the command to check that each accepted email appears once. The delivery table records
+attempts and provider acceptance. Reconcile unconfirmed attempts before resending. The Vercel reminder
+cron queues messages, and customer delivery requires a transactional mail transport.
