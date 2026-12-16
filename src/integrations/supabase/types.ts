@@ -758,6 +758,25 @@ export type Database = {
       };
     };
     Functions: {
+      claim_checkout_email: {
+        Args: { p_mode: "test" | "live"; p_order_id?: string };
+        Returns: {
+          id: string;
+          kind: "payment" | "cancellation" | "refund" | "reminder";
+          attempts: number;
+          recipient: string | null;
+          status: "sending" | "skipped";
+        }[];
+      };
+      finish_checkout_email: {
+        Args: {
+          p_id: string;
+          p_attempt: number;
+          p_result: "accepted" | "not_sent" | "unconfirmed";
+          p_provider_message_id?: string;
+        };
+        Returns: undefined;
+      };
       claim_sandbox_beluga_cancellation: {
         Args: {
           p_actor_id: string;
