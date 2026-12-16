@@ -1,44 +1,16 @@
-import { Link, useNavigate } from "@tanstack/react-router";
+import { getRouteApi, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { useEffect, useState } from "react";
-import { supabase } from "@/integrations/supabase/client";
-import { getMyAccount, getMyOrderReceipt } from "./account.functions";
-import { AccountFrame, AccountOrdersLoading } from "./AccountFrame";
+import { useState } from "react";
+import { getMyOrderReceipt } from "./account.functions";
+import { AccountOrdersPanel } from "./AccountOrdersPanel";
 import { ClinicalProgress, PaymentProgress } from "@/features/orders/OrderProgress";
 import { orderMoney } from "@/features/orders/order-progress";
 import { orderStatusMessage } from "@/features/orders/order-status";
 
-type Account = Awaited<ReturnType<typeof getMyAccount>>;
+const ordersRoute = getRouteApi("/_authenticated/account/");
 
 export function AccountPage() {
-  const navigate = useNavigate();
-  const load = useServerFn(getMyAccount);
-  const [data, setData] = useState<Account | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    load().then(
-      (account) => {
-        if (active) setData(account);
-      },
-      () => {
-        if (active) setErr("Could not load your account. Please try again later.");
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [load]);
-
-  async function signOut() {
-    const { error } = await supabase.auth.signOut();
-    if (error) {
-      setErr("Could not sign out. Please try again.");
-      return;
-    }
-    void navigate({ to: "/" });
-  }
+  const orders = ordersRoute.useLoaderData();
 
   const fmt = (d?: string | null) =>
     d
@@ -50,15 +22,14 @@ export function AccountPage() {
       : "—";
 
   return (
-    <AccountFrame
-      email={data?.email}
-      hasAdminRole={data?.hasAdminRole}
-      notice={err}
-      onSignOut={() => void signOut()}
-    >
-      {!data && !err && <AccountOrdersLoading />}
-      {data && data.orders.length === 0 && <p className="lx-muted">No orders yet.</p>}
-      {data?.orders.map((o) => (
+    <AccountOrdersPanel>
+      {!orders && (
+        <p className="m-0 text-sm text-destructive" role="alert">
+          Could not load your orders. Please try again later.
+        </p>
+      )}
+      {orders?.length === 0 && <p className="lx-muted">No orders yet.</p>}
+      {orders?.map((o) => (
         <div
           key={o.order_number}
           className="account-order"
@@ -94,7 +65,7 @@ export function AccountPage() {
           </div>
         </div>
       ))}
-    </AccountFrame>
+    </AccountOrdersPanel>
   );
 }
 
