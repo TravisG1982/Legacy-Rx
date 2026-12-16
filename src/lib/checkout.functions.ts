@@ -94,6 +94,7 @@ export const readCheckout = createServerFn({ method: "POST" })
       context.mode === "test" &&
       paymentStatus === "paid" &&
       refundedAmountCents === 0 &&
+      !progress?.cancellation_review_required &&
       (refundStatus === null || (refundStatus === "pending" && Boolean(fullRefundInProgress)));
     return {
       mode: context.mode,

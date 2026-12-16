@@ -8,6 +8,12 @@ export type Database = {
   };
   public: {
     Tables: {
+      sandbox_beluga_cancellations: {
+        Row: { order_id: string; master_id: string; outcome: string; requested_at: string };
+        Insert: { order_id: string; master_id: string; outcome?: string; requested_at?: string };
+        Update: { order_id?: string; master_id?: string; outcome?: string; requested_at?: string };
+        Relationships: [];
+      };
       checkout_intake_reminders: {
         Row: {
           order_id: string;
@@ -746,6 +752,19 @@ export type Database = {
       };
     };
     Functions: {
+      claim_sandbox_beluga_cancellation: {
+        Args: {
+          p_actor_id: string;
+          p_order_id: string;
+          p_account_id: string;
+          p_can_start: boolean;
+        };
+        Returns: Json;
+      };
+      save_sandbox_beluga_cancellation: {
+        Args: { p_actor_id: string; p_order_id: string; p_master_id: string; p_outcome: string };
+        Returns: undefined;
+      };
       queue_checkout_intake_reminders: { Args: Record<PropertyKey, never>; Returns: number };
       reserve_stripe_order_checkout: {
         Args: {

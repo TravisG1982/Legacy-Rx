@@ -57,6 +57,11 @@ const readbackSchema = z.object({
   resolvedStatus: z.enum(["open", "closed"]).optional(),
 });
 const errorSchema = z.object({ status: z.literal(400), error: z.string() });
+const cancellationSchema = z.object({
+  status: z.literal(200),
+  outcome: z.enum(["canceled", "resolved"]),
+  alreadyProcessed: z.boolean().optional(),
+});
 const preCreationRejections = new Set([
   "Missing metadata",
   "Missing values",
@@ -106,10 +111,20 @@ type Creation =
   | { state: "uncertain" }
   | { state: "rejected" };
 
+function belugaApiKey(environment: BelugaEnvironment) {
+  return process.env[
+    environment === "test" ? "BELUGA_STAGING_API_KEY" : "BELUGA_PRODUCTION_API_KEY"
+  ]?.trim();
+}
+
+export function belugaApiConfigured(environment: BelugaEnvironment) {
+  return Boolean(belugaApiKey(environment));
+}
+
 export function belugaVisitClient(environment: BelugaEnvironment) {
   const staging = environment === "test";
   const base = staging ? "https://api-staging.belugahealth.com" : "https://api.belugahealth.com";
-  const key = process.env[staging ? "BELUGA_STAGING_API_KEY" : "BELUGA_PRODUCTION_API_KEY"]?.trim();
+  const key = belugaApiKey(environment);
   if (!key) throw new Error("Beluga API credentials are not configured for this environment.");
 
   async function request(path: string, init?: RequestInit) {
@@ -129,6 +144,26 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
   }
 
   return {
+    async cancelSandboxVisit(masterId: string) {
+      if (!staging) throw new Error("Beluga cancellation is limited to staging.");
+      const id = belugaMasterIdSchema.parse(masterId);
+      try {
+        const { response, body } = await request("/external/cancelVisit", {
+          method: "POST",
+          body: JSON.stringify({ masterId: id }),
+        });
+        const result = cancellationSchema.safeParse(body);
+        if (response.ok && result.success) {
+          if (result.data.outcome === "resolved") return "resolved";
+          // A pre-existing cancellation is reviewed until staging confirms how it was reached.
+          if (!result.data.alreadyProcessed) return "canceled";
+        }
+      } catch {
+        // A lost response can hide a completed cancellation. Do not repeat the POST.
+      }
+      return "uncertain";
+    },
+
     async create(payload: ReturnType<typeof buildBelugaIntake>): Promise<Creation> {
       try {
         const { response, body } = await request("/visit/createInitialIntake", {

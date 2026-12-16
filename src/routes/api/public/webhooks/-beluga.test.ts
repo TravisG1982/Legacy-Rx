@@ -26,6 +26,23 @@ const handler = (
 const SECRET = "synthetic_" + "a".repeat(40);
 const WRONG_SECRET = "other_" + "b".repeat(40);
 const base = { masterId: "legacyrx_synthetic", event: "FORM_SUBMITTED" };
+const shipment = { masterId: base.masterId, orderId: "vendor_order_123" };
+const shipped = {
+  ...shipment,
+  event: "PHARMACY_ORDER_SHIPPED",
+  info: { carrier: "Synthetic carrier", tracking: "tracking_123" },
+};
+const delivered = {
+  ...shipment,
+  event: "PACKAGE_DELIVERED",
+  info: {
+    ...shipped.info,
+    trackerStatus: "delivered",
+    trackerId: "tracker_123",
+    trackingUrl: "https://example.test/tracking/123",
+    deliveredDate: "2026-12-16T13:00:00Z",
+  },
+};
 const rx = {
   masterId: base.masterId,
   event: "RX_WRITTEN",
@@ -82,6 +99,13 @@ describe("Beluga receiver", () => {
     { ...base, event: "CONSULT_CANCELED" },
     rx,
     { ...base, event: "CONSULT_CONCLUDED", visitOutcome: "prescribed" },
+    { ...shipment, event: "PHARMACY_ORDER_IN_FULFILLMENT" },
+    shipped,
+    { ...shipment, event: "PHARMACY_ORDER_DELIVERED" },
+    { ...shipment, event: "PACKAGE_IN_TRANSIT", info: { trackerId: "tracker_123" } },
+    { ...shipment, event: "PACKAGE_OUT_FOR_DELIVERY" },
+    delivered,
+    { ...shipment, event: "PACKAGE_DELIVERY_FAILED", info: { trackerStatus: "failed" } },
   ])("durably receives the documented payload $event", async (payload) => {
     const response = await send(request(payload));
     expect(response.status).toBe(200);
@@ -195,6 +219,11 @@ describe("Beluga receiver", () => {
       { ...base, event: "CONSULT_CONCLUDED", visitOutcome: "permanent_denial" },
       { ...rx, docName: undefined },
       { ...rx, medsPrescribed: [{ medId: "missing_fields" }] },
+      { ...shipped, orderId: undefined },
+      { ...shipped, orderId: " \t" },
+      { ...delivered, orderId: 123 },
+      { ...delivered, info: [] },
+      { ...shipped, info: { tracking: 123 } },
     ]) {
       expect((await send(request(payload))).status).toBe(422);
     }
@@ -229,6 +258,23 @@ describe("Beluga receiver", () => {
     );
     await send(request(base));
     expect(rpc.mock.calls[0][1]).toEqual(rpc.mock.calls[1][1]);
+  });
+
+  it("retains only documented tracking fields and ignores caller-supplied mode and identity", async () => {
+    await send(
+      request({
+        info: { address: "synthetic private detail", ...delivered.info },
+        eventId: "unagreed-id",
+        event: delivered.event,
+        orderId: delivered.orderId,
+        masterId: delivered.masterId,
+        environment: "live",
+      }),
+    );
+    await send(request(delivered));
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(rpc.mock.calls[0][1]).toEqual(rpc.mock.calls[1][1]);
+    expect(rpc.mock.calls[0][1]).toMatchObject({ p_environment: "test", p_payload: delivered });
   });
 
   it("rejects invalid UTF-8, empty bodies and oversized multibyte content", async () => {

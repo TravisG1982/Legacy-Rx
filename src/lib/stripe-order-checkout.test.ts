@@ -257,6 +257,8 @@ function useReviewedSandboxRequest(canClose = true) {
       paymentIntent: "pi_captured",
       availableCents: session.amount_total,
       active: { id: sandboxRequest.requestId, amountCents: sandboxRequest.amountCents, canClose },
+      cancellation: "unavailable",
+      canResumeCancellationRefund: false,
     },
   });
 }

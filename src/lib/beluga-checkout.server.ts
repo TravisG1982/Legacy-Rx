@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { completedBelugaContact } from "./assessment.server";
-import { belugaIntakeSchema } from "./beluga-api.server";
+import { belugaApiConfigured, belugaIntakeSchema } from "./beluga-api.server";
 import { belugaWebhookEnvironment, type BelugaEnvironment } from "./beluga-webhook.server";
 import { MED_INFO, type MedKey } from "./legacyrx-data";
 
@@ -13,8 +13,7 @@ const catalogSchema = z.object({
 });
 
 export function belugaCheckoutOffer(mode: BelugaEnvironment, med: MedKey, plan: string) {
-  const key = mode === "test" ? "BELUGA_STAGING_API_KEY" : "BELUGA_PRODUCTION_API_KEY";
-  if (MED_INFO[med].track !== "glp1" || !process.env[key]?.trim()) return null;
+  if (MED_INFO[med].track !== "glp1" || !belugaApiConfigured(mode)) return null;
   if (mode === "live" && belugaWebhookEnvironment() !== mode) return null;
 
   try {

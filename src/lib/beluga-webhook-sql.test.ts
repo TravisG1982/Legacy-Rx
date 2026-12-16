@@ -41,12 +41,64 @@ beforeAll(async () => {
   await db.exec(
     readFileSync("supabase/migrations/20261130120000_beluga_visit_creation.sql", "utf8"),
   );
+  await reserve("before_fulfillment_migration");
+  await receive(base("before_fulfillment_migration"));
+  await db.exec(
+    readFileSync(
+      "supabase/migrations/20261216140000_allow_beluga_fulfillment_receipts.sql",
+      "utf8",
+    ),
+  );
 });
 afterAll(async () => {
   await db.close();
 });
 
 describe("Beluga receipt SQL (real migration, synthetic data)", () => {
+  it("preserves receipts recorded before the fulfillment migration", async () => {
+    const legacy = base("before_fulfillment_migration");
+    expect(await rows(legacy.masterId)).toEqual([
+      { event: legacy.event, payload: legacy, possible_duplicate: false },
+    ]);
+    expect(await receive(legacy)).toBe("possible_duplicate");
+  });
+
+  it("stores a vendor order ID separately from the linked local order and retains repeat deliveries", async () => {
+    const localOrderId = "33333333-3333-3333-3333-333333333333";
+    await db.query("insert into orders values($1,'paid')", [localOrderId]);
+    await reserve("fulfillment", "test", localOrderId);
+    const shipped = {
+      ...base("fulfillment", "PHARMACY_ORDER_SHIPPED"),
+      orderId: "vendor_order_482",
+      info: { carrier: "Synthetic carrier", tracking: "tracking_482" },
+    };
+    const delayed = {
+      ...shipped,
+      event: "PACKAGE_IN_TRANSIT",
+      info: { trackerId: "tracking_482" },
+    };
+    expect(await receive(shipped, "live")).toBe("visit_unavailable");
+    await expect(receive({ ...shipped, orderId: undefined })).rejects.toThrow(/vendor_order_id/);
+    await expect(receive({ ...shipped, orderId: " \t" })).rejects.toThrow(/vendor_order_id/);
+    expect(await receive(shipped)).toBe("stored");
+    expect(await receive(shipped)).toBe("possible_duplicate");
+    expect(await receive(delayed)).toBe("stored");
+    expect(await rows("fulfillment")).toEqual(
+      expect.arrayContaining([
+        { event: shipped.event, possible_duplicate: false, payload: shipped },
+        { event: shipped.event, possible_duplicate: true, payload: shipped },
+        { event: delayed.event, possible_duplicate: false, payload: delayed },
+      ]),
+    );
+    expect(await rows("fulfillment")).toHaveLength(3);
+    expect(
+      (await db.query("select order_id from beluga_visits where master_id='fulfillment'")).rows,
+    ).toEqual([{ order_id: localOrderId }]);
+    expect((await db.query("select status from orders where id=$1", [localOrderId])).rows).toEqual([
+      { status: "paid" },
+    ]);
+  });
+
   it("keeps staging slots unique and stores the hosted URL only with a confirmed visit", async () => {
     const sql =
       "insert into beluga_visits(master_id,environment,test_reference) values($1,'test',$2)";

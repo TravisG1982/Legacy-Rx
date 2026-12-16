@@ -19,6 +19,20 @@ const prescription = z.object({
   rxId: z.string(),
   pharmacyNotes: z.string(),
 });
+const fulfillmentOrder = z.object({
+  masterId: MasterId,
+  orderId: z.string().refine((value) => value.trim().length > 0),
+});
+const shipmentInfo = z.object({
+  carrier: z.string().optional(),
+  tracking: z.string().optional(),
+});
+const trackingInfo = shipmentInfo.extend({
+  trackerStatus: z.string().optional(),
+  trackerId: z.string().optional(),
+  trackingUrl: z.string().optional(),
+  deliveredDate: z.string().optional(),
+});
 // Strip unknown fields, including unagreed event-id/timestamp fields. No identity
 // or ordering guarantee can be inferred from the supplied webhook contract.
 const Payload = z.discriminatedUnion("event", [
@@ -34,6 +48,22 @@ const Payload = z.discriminatedUnion("event", [
     event: z.literal("RX_WRITTEN"),
     docName: z.string(),
     medsPrescribed: z.array(prescription),
+  }),
+  fulfillmentOrder.extend({
+    event: z.enum(["PHARMACY_ORDER_IN_FULFILLMENT", "PHARMACY_ORDER_DELIVERED"]),
+  }),
+  fulfillmentOrder.extend({
+    event: z.literal("PHARMACY_ORDER_SHIPPED"),
+    info: shipmentInfo.optional(),
+  }),
+  fulfillmentOrder.extend({
+    event: z.enum([
+      "PACKAGE_IN_TRANSIT",
+      "PACKAGE_OUT_FOR_DELIVERY",
+      "PACKAGE_DELIVERED",
+      "PACKAGE_DELIVERY_FAILED",
+    ]),
+    info: trackingInfo.optional(),
   }),
 ]);
 
