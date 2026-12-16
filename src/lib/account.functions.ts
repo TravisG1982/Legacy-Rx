@@ -2,6 +2,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { orderProgressColumns } from "./order-progress";
 
 // ILIKE is case-insensitive, but its pattern characters must be treated as
 // literal email characters (underscores are common in addresses).
@@ -15,11 +16,11 @@ export const getMyAccount = createServerFn({ method: "GET" })
     const email = await verifiedAccountEmail(userId);
     // Orders are matched by the verified account email (checkout doesn't require sign-in).
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const orderColumns =
-      "order_number, product_name, total, status, created_at, is_renewal, email";
     const linkedOrders = await supabaseAdmin
-      .from("orders")
-      .select(orderColumns)
+      .from("order_overviews")
+      .select(
+        `id,environment,order_number,product_name,total,status,created_at,email,full_refund_requested,${orderProgressColumns}`,
+      )
       .eq("user_id", userId)
       .ilike("email", emailPattern(email))
       .neq("environment", "stripe_test")
@@ -27,10 +28,43 @@ export const getMyAccount = createServerFn({ method: "GET" })
       .order("created_at", { ascending: false })
       .limit(50);
     if (linkedOrders.error) throw new Error("Could not load your orders.");
-    const orders = (linkedOrders.data ?? []).filter((order) =>
-      sameVerifiedEmail(order.email, email),
-    );
+    const orders = (linkedOrders.data ?? [])
+      .filter((order) => sameVerifiedEmail(order.email, email))
+      .map(({ id, environment, full_refund_requested, ...order }) => ({
+        ...order,
+        receiptOrderId:
+          environment === "stripe_live" &&
+          (order.payment_status === "paid" || order.payment_status === "refunded")
+            ? id
+            : null,
+        intakeOrderId:
+          environment === "stripe_live" &&
+          order.status === "paid" &&
+          order.payment_status === "paid" &&
+          !full_refund_requested &&
+          order.refund_status !== "pending" &&
+          !order.cancellation_requested &&
+          !order.intake_submitted &&
+          !order.consultation_completed &&
+          !order.prescription_written
+            ? id
+            : null,
+      }));
     return { email, orders };
+  });
+
+export const getMyOrderReceipt = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator(z.object({ orderId: z.string().uuid() }))
+  .handler(async ({ data, context }) => {
+    const { setResponseHeader } = await import("@tanstack/react-start/server");
+    const { loadVerifiedOrderReceipt } = await import("./account-order-receipt.server");
+    setResponseHeader("Cache-Control", "no-store");
+    try {
+      return { url: await loadVerifiedOrderReceipt(context.userId, data.orderId) };
+    } catch {
+      throw new Error("Could not open your receipt.");
+    }
   });
 
 /** Each status request independently verifies the account email and order ownership. */

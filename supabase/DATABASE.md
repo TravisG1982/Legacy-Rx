@@ -103,16 +103,16 @@ Until `20261026120100` is applied, the service-only `save_admin_coupon` and `del
 
 On October 23, both admin migrations, both coupon functions, and their SQL grants were verified in the hosted project. A coupon create/delete was exercised inside a transaction and rolled back; the test coupon and its audit rows were absent afterward. No client-facing coupon write was performed against the hosted project.
 
-Admin OAuth and email-confirmation callbacks use the exact `/auth` URL. The browser temporarily stores an allowlisted `/admin` or `/travis` destination in that tab's `sessionStorage` and removes it after a successful sign-in. A callback opened on another device, an invalid destination, or an ordinary new `/auth` visit goes to `/account`.
+Admin OAuth and email-confirmation callbacks use the exact `/auth` URL. The browser temporarily stores `/admin` or an exact Orders, Leads, Pricing or Staff path in the tab's `sessionStorage` and removes it after successful sign-in. A callback opened on another device, an invalid destination, or an ordinary new `/auth` visit goes to `/account`.
 
 ## First owner assignment and staff access
 
 1. Both admin migrations are applied. Verify TOTP MFA is enabled in Supabase Auth settings and email confirmation is required. Remove `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `TRAVIS_PASSWORD` from deployment settings after verifying the new path.
 2. The customer creates or signs into a personal Supabase Auth account and confirms its email. Out of band, verify the customer's identity and obtain their **exact Auth user ID** from the Supabase Auth dashboard. Do not select the account by email alone or grant a role during ordinary sign-up.
 3. A trusted operator executes a reviewed SQL statement in the Supabase SQL editor, replacing the placeholder with that verified user ID: `insert into public.admin_roles (user_id, role) select id, 'owner' from auth.users where id = '<verified-auth-user-uuid>'::uuid and email_confirmed_at is not null;`. Check that exactly one row was inserted and that the resulting user ID matches the intended account. Do not place this statement in a migration or automate the first owner grant.
-4. The owner signs in at `/admin` or `/travis`, enrolls an authenticator, and verifies a TOTP code. Test access with a fresh session. Revoke access by deleting the `admin_roles` row; the next server request checks the table and is denied even if the browser session remains active.
+4. The owner signs in at `/admin`, enrolls an authenticator, and verifies a TOTP code. Test access with a fresh session. A trusted operator can revoke an owner role manually. The next server request checks the current assignment.
 
-For later staff accounts, use the same identity verification and exact-ID procedure. Insert `role = 'staff'` with only the approved permission flags set to true; all omitted flags remain false. There is no staff-management UI. The application never exposes the service key to the browser.
+Migration `20261215130000_admin_order_views_and_staff.sql` adds `view_orders` (false for existing staff by default), a service-only order summary, and audited staff management functions. Apply it before deploying the new admin and account code. The owner uses `/admin/staff` to assign permissions to an existing verified account by exact email. Updates and revocations use the staff user ID and the assignment revision. The database rechecks ownership, changes the staff assignment and writes the audit row in one transaction. A revoked staff role loses access on its next server request. Owner provisioning stays manual.
 
 On October 23, `thisissoftwaredevv@gmail.com` was temporarily assigned `owner` for live testing. TOTP enrollment and verification opened `/travis` and `/admin`; changing that same account to restricted `staff` immediately changed the pages it could view; deleting its role immediately returned `/admin` to “Access unavailable.” The temporary role was removed and the local session signed out. The verified TOTP factor remains on that Auth account. No customer owner/staff role has been provisioned by this test.
 
@@ -131,6 +131,28 @@ Rollback: the old code works against both additive migrations; do not apply step
 ## Test-mode Stripe tables (applied October 26)
 
 `payment_test_orders` holds test orders only (email, medication, plan, server-fixed `amount_cents`, status, Stripe session/intent ids, hash of the buyer's access token); it holds no intake answers and is separate from `orders`. A partial unique index allows one open attempt (`pending_payment` or `payment_failed`) per email, product and plan. `payment_test_webhook_events` stores processed Stripe event ids. Both tables have RLS enabled with no client policies and no `anon`/`authenticated` privileges; `service_role` has `SELECT/INSERT/UPDATE` (events: `SELECT/INSERT`). `apply_payment_test_event(...)` is `SECURITY DEFINER`, executable only by `service_role`: it records the event id and advances the order in one transaction (status rank `pending_payment` < `abandoned`/`payment_failed` < `authorized` < `paid` < `order_error`), marks an amount or currency mismatch as `order_error`, and rolls back (not consuming the event id) when the order is unknown. A signed declined-card event can update an open Checkout before completion only if a server-stored session exists and its amount/currency match. The migration SQL is exercised by `src/lib/stripe-test-sql.test.ts` on PGlite with synthetic rows.
+
+## Checkout intake reminders
+
+Migration `20261215140000_prepare_checkout_intake_reminders.sql` prepares one queue record per paid Stripe live order and reminder day. The first recorded Stripe checkout completion anchors the 24-hour, day 3, day 7, day 10 and day 13 windows. Only the current window is eligible. A closed order, a refund request, an expired reminder window or a stored Beluga event for the same live order removes it from the pending view.
+
+The hourly Vercel job calls `GET /api/cron/intake-reminders` with the server-only `CRON_SECRET`. Its RPC creates reminder metadata and returns a count. The queue contains no email addresses or clinical payloads. Client roles have no access. Apply the migration before enabling the cron secret on the deployment.
+
+## Order operations and recorded refunds
+
+Migration `20261215150000_record_stripe_order_refunds.sql` backfills the existing full-refund records and stores each matched Stripe refund by provider ID. The table is service-only. The existing full-refund action still requires a full-charge reservation and refuses active partial refunds. The order summary exposes the cumulative successful refund amount. A partial refund preserves the paid status until successful refunds cover the charge.
+
+Migration `20261215160000_admin_order_notes_and_export.sql` adds separate staff permissions for notes and order exports. Both require order visibility. Notes retain the author ID, verified email, available display name and a server timestamp. A retried note ID cannot create a second note or audit entry. The CSV export uses Eastern Time date boundaries, excludes Sandbox orders, and reads an explicit projection with no contact information, notes or clinical payloads. Tracking values require a provider-backed source.
+
+Migration `20261215170000_admin_order_summary_and_sandbox_refunds.sql` adds the Orders summary and the Sandbox refund permission. Summary counts use Eastern Time order dates and exclude Sandbox orders. Stripe sales and refunds use the recorded payment and successful refund dates and include Stripe live only. Beluga fulfillment and shipping metrics remain unavailable until the provider supplies reliable signals.
+
+The `order_overviews` projection includes a cancellation request recorded for a Beluga visit in the order's Stripe mode. A request excludes the order from pending intake and consultation counts and pauses intake continuation. The receipt leaves the recorded order and payment states in place.
+
+Manual refunds require verified MFA and order refund permission. The database checks the Sandbox account, payment and expected remaining balance, then reserves the request and audits it under the checkout lock. The Stripe idempotency key follows the request UUID. Signed refund events and retries update the same provider refund record. After the retry window, the app reconciles by request metadata. Once an unconfirmed request is at least 24 hours old, staff can confirm its absence in the Stripe Sandbox Dashboard and close it. The server checks Stripe again and records a matching refund if it finds one. Closing releases the reservation, records an audit event and retires the request UUID for new writes. A later matching Stripe receipt can still update the order.
+
+The order view treats a reserved staff refund as pending until staff close the request or its provider receipt is linked. Checkout, the admin and account views, and the export show a failed refund attempt separately from the cumulative confirmed amount. Pending refunds pause intake continuation and are excluded from the paid orders with unconfirmed intake. A recorded full-refund request also keeps intake paused in the account, including after a failed attempt. A confirmed partial refund leaves the payment paid and removes the full Sandbox refund action from checkout.
+
+When a sender is connected, recheck order and intake eligibility before dispatch, use the order/day pair as a stable delivery key, and record delivery only after the provider confirms acceptance. The pending view is a local eligibility check. Beluga readback semantics still need confirmation before enabling live reminders. The cron does not send messages, close orders or call Stripe.
 
 ## Deferred cleanup (not done)
 

@@ -1,7 +1,7 @@
 // src/lib/orders.server.ts — order housekeeping.
 // Server-only; imported lazily from handlers.
 
-/** Orders left unpaid for 24h become "abandoned" (lost sales in /travis). */
+/** Orders left unpaid for 24h become "abandoned" when the admin leads list loads. */
 export async function sweepAbandonedOrders() {
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();

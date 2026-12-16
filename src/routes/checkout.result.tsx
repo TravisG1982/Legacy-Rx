@@ -10,6 +10,7 @@ import {
   resumeCheckout,
 } from "../lib/checkout.functions";
 import type { MedKey } from "../lib/legacyrx-data";
+import { orderMoney } from "../lib/order-progress";
 
 type CheckoutSearch = { o?: string; t?: string; order?: string; cancelled?: boolean };
 
@@ -60,7 +61,11 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
     status: string;
     orderNumber: string;
     refundStatus?: string | null;
-    mode?: "test" | "live";
+    refundedAmountCents?: number;
+    refundFailed?: boolean;
+    cancellationRequested?: boolean;
+    canContinueIntake?: boolean;
+    sandboxFullRefundAvailable?: boolean;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -118,6 +123,11 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
         const visit = await intake({ data });
         if (visit.state === "ready") {
           window.location.assign(visit.url);
+        } else if (visit.state === "cancellation_requested") {
+          setState(
+            (current) =>
+              current && { ...current, cancellationRequested: true, canContinueIntake: false },
+          );
         } else if (visit.state === "assessment_required") {
           setRecoveryMed(visit.med);
         } else if (visit.state === "pending") {
@@ -138,6 +148,7 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
     }
   }
 
+  const refundedAmountCents = state?.refundedAmountCents ?? 0;
   return (
     <FunnelShell pct={100} wide>
       <h2 className="qcard-title">Payment status</h2>
@@ -164,11 +175,21 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
             </p>
           )}
           {order && state.refundStatus === "pending" && (
-            <p className="qsub">Awaiting test refund confirmation.</p>
+            <p className="qsub">Awaiting refund confirmation.</p>
           )}
-          {order && state.refundStatus === "failed" && (
+          {order && state.refundFailed && (
             <p className="qsub" role="alert">
-              Stripe reported that the test refund failed.
+              Stripe reported that a refund attempt failed.
+            </p>
+          )}
+          {order && state.status === "paid" && refundedAmountCents > 0 && (
+            <p className="qsub">
+              Partially refunded · {orderMoney.format(refundedAmountCents / 100)}
+            </p>
+          )}
+          {order && state.cancellationRequested && (
+            <p className="qsub" role="status">
+              We received a cancellation request for your visit.
             </p>
           )}
           {order && state.status === "pending_payment" && (
@@ -182,8 +203,7 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
             </button>
           )}
           {order &&
-            state.status === "paid" &&
-            !state.refundStatus &&
+            state.canContinueIntake &&
             (recoveryMed ? (
               <Link to="/qualify" search={{ med: recoveryMed, order }} className="btn btn-primary">
                 Confirm assessment details
@@ -198,21 +218,18 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
                 Continue to medical form
               </button>
             ))}
-          {order &&
-            state.mode === "test" &&
-            state.status === "paid" &&
-            state.refundStatus !== "failed" && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={() => void act("refund")}
-              >
-                {state.refundStatus === "pending"
-                  ? "Check or retry test refund"
-                  : "Refund full test payment"}
-              </button>
-            )}
+          {order && state.sandboxFullRefundAvailable && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => void act("refund")}
+            >
+              {state.refundStatus === "pending"
+                ? "Check or retry test refund"
+                : "Refund full test payment"}
+            </button>
+          )}
         </>
       ) : (
         <p className="qsub">Loading…</p>
