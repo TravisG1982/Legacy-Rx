@@ -3,12 +3,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useState } from "react";
 import { FunnelLoading, FunnelShell } from "@/components/layout/FunnelShell";
 import { getStripeTestOrderStatus } from "./stripe-test-checkout.functions";
-import {
-  openCheckoutIntake,
-  readCheckout,
-  requestSandboxRefund,
-  resumeCheckout,
-} from "./checkout.functions";
+import { openCheckoutIntake, readCheckout, resumeCheckout } from "./checkout.functions";
 import type { MedKey } from "@/features/catalog/legacyrx-data";
 import { orderMoney } from "@/features/orders/order-progress";
 
@@ -49,7 +44,6 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
   const load = useServerFn(getStripeTestOrderStatus);
   const loadOrder = useServerFn(readCheckout);
   const resume = useServerFn(resumeCheckout);
-  const refund = useServerFn(requestSandboxRefund);
   const intake = useServerFn(openCheckoutIntake);
   const [state, setState] = useState<{
     status: string;
@@ -59,7 +53,6 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
     refundFailed?: boolean;
     cancellationRequested?: boolean;
     canContinueIntake?: boolean;
-    sandboxFullRefundAvailable?: boolean;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -102,7 +95,7 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
     };
   }, [o, t, order, load, loadOrder, refresh]);
 
-  async function act(action: "resume" | "refund" | "intake") {
+  async function act(action: "resume" | "intake") {
     if (!order || busy) return;
     const data = { orderId: order };
     setBusy(true);
@@ -113,32 +106,28 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
         window.location.assign(url);
         return;
       }
-      if (action === "intake") {
-        const visit = await intake({ data });
-        if (visit.state === "ready") {
-          window.location.assign(visit.url);
-        } else if (visit.state === "cancellation_requested") {
-          setState(
-            (current) =>
-              current && { ...current, cancellationRequested: true, canContinueIntake: false },
-          );
-        } else if (visit.state === "assessment_required") {
-          setRecoveryMed(visit.med);
-        } else if (visit.state === "pending") {
-          setActionError("We’re confirming your visit. Try opening the form again shortly.");
-        } else {
-          setActionError(
-            "We need to check your visit before opening the form. Please contact support with your order number.",
-          );
-        }
-        return;
+      const visit = await intake({ data });
+      if (visit.state === "ready") {
+        window.location.assign(visit.url);
+      } else if (visit.state === "cancellation_requested") {
+        setState(
+          (current) =>
+            current && { ...current, cancellationRequested: true, canContinueIntake: false },
+        );
+      } else if (visit.state === "assessment_required") {
+        setRecoveryMed(visit.med);
+      } else if (visit.state === "pending") {
+        setActionError("We’re confirming your visit. Try opening the form again shortly.");
+      } else {
+        setActionError(
+          "We need to check your visit before opening the form. Please contact support with your order number.",
+        );
       }
-      await refund({ data });
     } catch (failure) {
       setActionError(failure instanceof Error ? failure.message : "Could not update the order.");
     } finally {
       setBusy(false);
-      if (action !== "intake") setRefresh((n) => n + 1);
+      if (action === "resume") setRefresh((n) => n + 1);
     }
   }
 
@@ -211,18 +200,6 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
                 Continue to medical form
               </button>
             ))}
-          {order && state.sandboxFullRefundAvailable && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy}
-              onClick={() => void act("refund")}
-            >
-              {state.refundStatus === "pending"
-                ? "Check or retry test refund"
-                : "Refund full test payment"}
-            </button>
-          )}
         </>
       ) : (
         <PaymentStatusLoading />

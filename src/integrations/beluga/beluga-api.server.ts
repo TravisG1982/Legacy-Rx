@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { dateOfBirthStatus } from "@/features/assessment/date-of-birth.ts";
 import { STATE_CODES } from "@/features/catalog/legacyrx-data.ts";
+import type { BelugaCreationErrorCode } from "./beluga-visit-diagnostics";
 import type { BelugaEnvironment } from "./beluga-webhook.server.ts";
 
 const nonempty = z.string().trim().min(1);
@@ -108,8 +109,7 @@ export function buildBelugaIntake(masterId: string, input: BelugaIntake) {
 
 type Creation =
   | { state: "created"; formLink: string }
-  | { state: "uncertain" }
-  | { state: "rejected" };
+  | { state: "uncertain" | "rejected"; reason: BelugaCreationErrorCode };
 
 function belugaApiKey(environment: BelugaEnvironment) {
   return process.env[
@@ -127,8 +127,8 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
   const key = belugaApiKey(environment);
   if (!key) throw new Error("Beluga API credentials are not configured for this environment.");
 
-  async function request(path: string, init?: RequestInit) {
-    const response = await fetch(`${base}${path}`, {
+  function request(path: string, init?: RequestInit) {
+    return fetch(`${base}${path}`, {
       ...init,
       headers: {
         Authorization: `Bearer ${key}`,
@@ -139,8 +139,6 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
       redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });
-    const body: unknown = await response.json();
-    return { response, body };
   }
 
   return {
@@ -148,10 +146,11 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
       if (!staging) throw new Error("Beluga cancellation is limited to staging.");
       const id = belugaMasterIdSchema.parse(masterId);
       try {
-        const { response, body } = await request("/external/cancelVisit", {
+        const response = await request("/external/cancelVisit", {
           method: "POST",
           body: JSON.stringify({ masterId: id }),
         });
+        const body: unknown = await response.json();
         const result = cancellationSchema.safeParse(body);
         if (response.ok && result.success) {
           if (result.data.outcome === "resolved") return "resolved";
@@ -165,34 +164,48 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
     },
 
     async create(payload: ReturnType<typeof buildBelugaIntake>): Promise<Creation> {
+      let response: Response | undefined;
       try {
-        const { response, body } = await request("/visit/createInitialIntake", {
+        response = await request("/visit/createInitialIntake", {
           method: "POST",
           body: JSON.stringify(payload),
         });
+        if (!response.ok && response.status !== 400) {
+          await response.body?.cancel().catch(() => {});
+          return {
+            state: "uncertain",
+            reason:
+              response.status === 401 || response.status === 403 ? "access_denied" : "http_error",
+          };
+        }
+        const body: unknown = await response.json();
         const success = createdSchema.safeParse(body);
         if (response.ok && success.success && success.data.data.masterId === payload.masterId) {
           return { state: "created", formLink: success.data.data.formLink };
         }
         const failure = errorSchema.safeParse(body);
-        if (
-          (response.ok || response.status === 400) &&
-          failure.success &&
-          preCreationRejections.has(failure.data.error)
-        ) {
-          return { state: "rejected" };
+        if (failure.success && preCreationRejections.has(failure.data.error)) {
+          return { state: "rejected", reason: "request_rejected" };
         }
-      } catch {
-        // A timeout, connection failure or unreadable response can hide a successful POST.
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          (error.name === "TimeoutError" || error.name === "AbortError")
+        ) {
+          return { state: "uncertain", reason: "timeout" };
+        }
+        if (!response) return { state: "uncertain", reason: "network_error" };
       }
-      return { state: "uncertain" };
+
+      return { state: "uncertain", reason: response?.ok ? "invalid_response" : "http_error" };
     },
 
     async read(masterId: string) {
       const id = belugaMasterIdSchema.safeParse(masterId);
       if (!id.success) throw new Error("Invalid Beluga visit identifier.");
       try {
-        const { response, body } = await request(`/visit/externalFetch/${id.data}`);
+        const response = await request(`/visit/externalFetch/${id.data}`);
+        const body: unknown = await response.json();
         const success = readbackSchema.safeParse(body);
         if (response.ok && success.success && success.data.masterId === id.data)
           return success.data;

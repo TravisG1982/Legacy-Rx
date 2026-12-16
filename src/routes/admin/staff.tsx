@@ -102,7 +102,7 @@ function StaffAccess({ staff }: { staff: Staff[] }) {
 
   return (
     <>
-      <h1 className="mb-2 text-2xl font-semibold">Staff access</h1>
+      <h1 className="mb-2 text-2xl font-semibold">Team access</h1>
       <p className="mb-5 text-sm lx-muted">
         Staff need an existing verified LegacyRX account and an authenticator.
       </p>

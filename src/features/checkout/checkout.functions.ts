@@ -89,13 +89,6 @@ export const readCheckout = createServerFn({ method: "POST" })
     const refundStatus = progress?.refund_status ?? null;
     const refundedAmountCents = progress?.refunded_amount_cents ?? 0;
     const cancellationRequested = progress?.cancellation_requested ?? false;
-    const fullRefundInProgress = payment.refund_requested_at && payment.refund_status !== "failed";
-    const sandboxFullRefundAvailable =
-      context.mode === "test" &&
-      paymentStatus === "paid" &&
-      refundedAmountCents === 0 &&
-      !progress?.cancellation_review_required &&
-      (refundStatus === null || (refundStatus === "pending" && Boolean(fullRefundInProgress)));
     return {
       mode: context.mode,
       status:
@@ -114,7 +107,6 @@ export const readCheckout = createServerFn({ method: "POST" })
         !payment.refund_requested_at &&
         !cancellationRequested &&
         refundStatus !== "pending",
-      sandboxFullRefundAvailable,
     };
   });
 
@@ -177,21 +169,5 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
         return { state: "assessment_required" as const, med: medication };
       }
       throw new Error("Could not open the medical form. Please check this same order again.");
-    }
-  });
-
-export const requestSandboxRefund = createServerFn({ method: "POST" })
-  .middleware([checkoutAccess])
-  .validator(orderInput)
-  .handler(async ({ data, context }) => {
-    if (context.mode !== "test") throw new Error("Refund is unavailable for this order.");
-    const { activeStripeCheckout } = await import("./stripe-checkout-config.server");
-    const { loadCheckoutForViewer } = await import("./stripe-order-checkout.server");
-    const { refundStripeOrder } = await import("./stripe-order-refunds.server");
-    const payment = await loadCheckoutForViewer(data.orderId, context.mode, context.viewer);
-    try {
-      await refundStripeOrder(await activeStripeCheckout(context.mode), payment.order_id);
-    } catch {
-      throw new Error("Could not confirm the refund. Check the same order again.");
     }
   });

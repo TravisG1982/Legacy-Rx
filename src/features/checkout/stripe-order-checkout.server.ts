@@ -40,18 +40,16 @@ export async function loadStripeCheckoutProgress(orderId: string, mode: StripeMo
     mode === "test"
       ? supabaseAdmin
           .from("sandbox_beluga_cancellations")
-          .select("outcome")
+          .select("order_id")
           .eq("order_id", orderId)
           .maybeSingle()
       : null;
   const [{ data, error }, sandboxCancellation] = await Promise.all([progress, cancellation]);
   if (error || !data?.payment_status || sandboxCancellation?.error)
     throw new Error("Order status is unavailable.");
-  const outcome = sandboxCancellation?.data?.outcome;
   return {
     ...data,
-    cancellation_requested: data.cancellation_requested || Boolean(outcome),
-    cancellation_review_required: outcome === "uncertain" || outcome === "resolved",
+    cancellation_requested: data.cancellation_requested || Boolean(sandboxCancellation?.data),
   };
 }
 
