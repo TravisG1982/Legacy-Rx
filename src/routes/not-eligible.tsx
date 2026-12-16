@@ -3,6 +3,7 @@ import { useEffect } from "react";
 import { FunnelShell } from "../components/FunnelShell";
 
 export const Route = createFileRoute("/not-eligible")({
+  staticData: { layout: "funnel" },
   head: () => ({
     meta: [
       { title: "Not Eligible - LegacyRX" },

@@ -2,6 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { FunnelShell } from "../components/FunnelShell";
 
 export const Route = createFileRoute("/thank-you")({
+  staticData: { layout: "funnel" },
   head: () => ({
     meta: [
       { title: "Thank You - LegacyRX" },

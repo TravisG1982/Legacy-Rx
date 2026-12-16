@@ -1,7 +1,7 @@
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useRef, useState } from "react";
-import { FunnelShell } from "../components/FunnelShell";
+import { FunnelLoading, FunnelShell } from "../components/FunnelShell";
 import { supabase } from "@/integrations/supabase/client";
 import { getCheckoutAccessMode, getCheckoutMode } from "../lib/checkout.functions";
 import { createFuseCheckout } from "../lib/fuse-checkout.functions";
@@ -10,6 +10,7 @@ import { leadSessionId } from "../lib/lead-capture";
 import { MEDS, hasFuseProgram, isMedKey, type MedKey } from "../lib/legacyrx-data";
 
 export const Route = createFileRoute("/start/$med")({
+  staticData: { layout: "funnel" },
   head: () => ({
     meta: [
       { title: "Start Your Visit - LegacyRX" },
@@ -100,8 +101,7 @@ function StartVisitPage() {
   const name = isMedKey(med) ? MEDS[med].co : "your treatment";
 
   return (
-    <FunnelShell pct={90} wide>
-      <h2 className="qcard-title" style={{ marginBottom: 6 }}>Start your visit</h2>
+    <FunnelShell pct={90} wide title="Start your visit">
       <p className="qsub" style={{ marginBottom: 16 }}>
         {name}: answer a few health questions and complete payment securely. A licensed provider usually reviews within 1 day. Not everyone qualifies.
       </p>
@@ -113,7 +113,7 @@ function StartVisitPage() {
         </p>
 
       ) : (
-        <p className="qsub">Opening your secure form…</p>
+        <FunnelLoading label="Opening your secure form" />
       )}
     </FunnelShell>
   );

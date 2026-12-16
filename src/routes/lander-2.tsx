@@ -11,6 +11,7 @@ import hipaaLogo from "@/assets/hipaa-compliant-transparent.webp";
 import legitScriptLogo from "@/assets/legitscript-certified.webp";
 
 export const Route = createFileRoute("/lander-2")({
+  staticData: { layout: "chromeless" },
   head: () => ({
     meta: [
       { title: "LegacyRX | Flat-Price GLP-1 Weight Care" },

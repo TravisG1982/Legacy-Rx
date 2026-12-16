@@ -7,6 +7,7 @@ import { allowedAdminSections } from "@/lib/admin-navigation";
 
 export const Route = createFileRoute("/admin")({
   ssr: false,
+  staticData: { layout: "chromeless" },
   head: () => ({
     meta: [{ title: "Admin - LegacyRX" }, { name: "robots", content: "noindex, nofollow" }],
   }),

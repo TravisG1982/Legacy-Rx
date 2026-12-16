@@ -82,7 +82,15 @@ function HomePage() {
             </div>
           </div>
           <div className="hero-media">
-            <img fetchPriority="high" decoding="async" src={heroImage} alt="LegacyRx community members high-fiving in a park" style={{ width: "100%", height: "auto", borderRadius: 16, display: "block", objectFit: "cover" }} />
+            <img
+              fetchPriority="high"
+              decoding="async"
+              src={heroImage}
+              width={1400}
+              height={933}
+              alt="LegacyRx community members high-fiving in a park"
+              style={{ width: "100%", height: "auto", borderRadius: 16, display: "block", objectFit: "cover" }}
+            />
             <div style={{ marginTop: 20, display: "flex", justifyContent: "center" }}>
               <TrustBadges />
             </div>

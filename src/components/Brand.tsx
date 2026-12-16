@@ -10,7 +10,7 @@ export function Wordmark({ cream = false }: { cream?: boolean }) {
 }
 
 export function LogoMark({ alt = "LegacyRX" }: { alt?: string }) {
-  return <img className="nav-logo-image" decoding="async" src={logo} alt={alt} />;
+  return <img className="nav-logo-image" decoding="async" src={logo} width={600} height={147} alt={alt} />;
 }
 
 export function CtaBand() {

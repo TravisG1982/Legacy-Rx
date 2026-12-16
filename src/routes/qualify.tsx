@@ -6,6 +6,8 @@ import { z } from "zod";
 import { supabase } from "@/integrations/supabase/client";
 
 import { FunnelShell } from "../components/FunnelShell";
+import { LoadingState } from "../components/PageLoading";
+import { Skeleton } from "../components/ui/skeleton";
 
 import { CONTRAINDICATIONS, HORMONE_CONTRAINDICATIONS, MED_INFO, MEDS, PROGRAM_TRACKS, STATES, isMedKey, medsForTrack, type MedKey, type Plan, type ProgramTrack, type Track } from "../lib/legacyrx-data";
 import { readFunnel, writeFunnel, type FunnelStep } from "../lib/funnel-store";
@@ -23,6 +25,7 @@ import { getCheckoutAccessMode } from "../lib/checkout.functions";
 
 
 export const Route = createFileRoute("/qualify")({
+  staticData: { layout: "funnel" },
   validateSearch: (search: Record<string, unknown>) => {
     const requestedStep = Number(search.step);
     const out: { step?: FunnelStep; track?: ProgramTrack; med?: MedKey; order?: string } = {};
@@ -368,7 +371,18 @@ function QualifyPage() {
 
 
   if (verifiedStep === null) {
-    return <FunnelShell pct={25} wide={false}><p className="qsub">Checking your assessment…</p></FunnelShell>;
+    return (
+      <FunnelShell pct={25}>
+        <LoadingState label="Checking your assessment" className="space-y-3">
+          <Skeleton className="h-7 w-48 max-w-full" />
+          <div className="space-y-2">
+            <Skeleton className="h-4 w-56 max-w-full" />
+            <Skeleton className="h-12" />
+          </div>
+          <Skeleton className="h-14 rounded-full" />
+        </LoadingState>
+      </FunnelShell>
+    );
   }
 
   return (

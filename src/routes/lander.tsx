@@ -7,6 +7,7 @@ import creamLogo from "@/assets/legacyrx-cream.webp";
 import { useFromPrices } from "@/hooks/use-live-prices";
 
 export const Route = createFileRoute("/lander")({
+  staticData: { layout: "chromeless" },
   head: () => ({
     meta: [
       { title: "LegacyRX | Doctor-Prescribed GLP-1, From $168.90/mo" },

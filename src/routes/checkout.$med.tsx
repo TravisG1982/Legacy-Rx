@@ -1,18 +1,28 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useRef, useState } from "react";
-import { FunnelShell } from "../components/FunnelShell";
+import { FunnelLoading, FunnelShell } from "../components/FunnelShell";
 import { readFunnel } from "../lib/funnel-store";
 import { MEDS, isMedKey, type Plan } from "../lib/legacyrx-data";
 import { startCheckout } from "../lib/checkout.functions";
 
 export const Route = createFileRoute("/checkout/$med")({
   ssr: false,
+  staticData: { layout: "funnel" },
   head: () => ({
     meta: [{ title: "Checkout - LegacyRX" }, { name: "robots", content: "noindex, nofollow" }],
   }),
   component: CheckoutPage,
+  pendingComponent: CheckoutPending,
 });
+
+function CheckoutPending() {
+  return (
+    <FunnelShell pct={90} wide title="Pay for your order">
+      <FunnelLoading label="Loading checkout" />
+    </FunnelShell>
+  );
+}
 
 function CheckoutPage() {
   const { med } = Route.useParams();
@@ -51,10 +61,7 @@ function CheckoutPage() {
   }
 
   return (
-    <FunnelShell pct={90} wide>
-      <h2 className="qcard-title" style={{ marginBottom: 6 }}>
-        Pay for your order
-      </h2>
+    <FunnelShell pct={90} wide title="Pay for your order">
       <p className="qsub" style={{ marginBottom: 16 }}>
         {MEDS[med].name} · {planInfo.label} · ${planInfo.total}
       </p>
