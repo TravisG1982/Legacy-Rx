@@ -1,13 +1,13 @@
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useRef, useState } from "react";
-import { FunnelLoading, FunnelShell } from "../components/FunnelShell";
+import { FunnelLoading, FunnelShell } from "@/components/layout/FunnelShell";
 import { supabase } from "@/integrations/supabase/client";
-import { getCheckoutAccessMode, getCheckoutMode } from "../lib/checkout.functions";
-import { createFuseCheckout } from "../lib/fuse-checkout.functions";
-import { readFunnel } from "../lib/funnel-store";
-import { leadSessionId } from "../lib/lead-capture";
-import { MEDS, hasFuseProgram, isMedKey, type MedKey } from "../lib/legacyrx-data";
+import { getCheckoutAccessMode, getCheckoutMode } from "@/features/checkout/checkout.functions";
+import { createFuseCheckout } from "@/integrations/fusehealth/fuse-checkout.functions";
+import { readFunnel } from "@/features/assessment/funnel-store";
+import { leadSessionId } from "@/features/leads/lead-capture";
+import { MEDS, hasFuseProgram, isMedKey, type MedKey } from "@/features/catalog/legacyrx-data";
 
 export const Route = createFileRoute("/start/$med")({
   staticData: { layout: "funnel" },

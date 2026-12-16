@@ -1,9 +1,9 @@
 import { createFileRoute, Link, Outlet, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
-import { AdminGate } from "@/components/AdminGate";
+import { AdminGate } from "@/features/admin/AdminGate";
 import { supabase } from "@/integrations/supabase/client";
-import { getAdminStatus } from "@/lib/admin-access.functions";
-import { allowedAdminSections } from "@/lib/admin-navigation";
+import { getAdminStatus } from "@/features/admin/admin-access.functions";
+import { allowedAdminSections } from "@/features/admin/admin-navigation";
 
 export const Route = createFileRoute("/admin")({
   ssr: false,

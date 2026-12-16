@@ -1,5 +1,5 @@
 import { createFileRoute, Link, notFound } from "@tanstack/react-router";
-import { getBlogPost } from "../lib/blog-data";
+import { getBlogPost } from "@/features/blog/blog-data";
 
 export const Route = createFileRoute("/blog/$slug")({
   loader: ({ params }) => {

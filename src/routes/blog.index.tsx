@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { BLOG_POSTS } from "../lib/blog-data";
+import { BLOG_POSTS } from "@/features/blog/blog-data";
 
 export const Route = createFileRoute("/blog/")({
   head: () => ({

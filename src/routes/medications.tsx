@@ -1,6 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { CtaBand } from "../components/Brand";
-import { useFromPrices } from "@/hooks/use-live-prices";
+import { AssessmentCtaBand } from "@/features/assessment/AssessmentCtaBand";
+import { useFromPrices } from "@/features/catalog/use-live-prices";
 import semaVial from "../assets/semaglutide-vial.webp";
 import tirzVial from "../assets/tirzepatide-vial.webp";
 
@@ -96,7 +96,7 @@ function MedicationsPage() {
         </div>
       </section>
 
-      <CtaBand />
+      <AssessmentCtaBand />
     </>
   );
 }

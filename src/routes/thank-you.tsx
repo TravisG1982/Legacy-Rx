@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { FunnelShell } from "../components/FunnelShell";
+import { FunnelShell } from "@/components/layout/FunnelShell";
 
 export const Route = createFileRoute("/thank-you")({
   staticData: { layout: "funnel" },

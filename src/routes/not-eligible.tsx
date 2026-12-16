@@ -1,6 +1,6 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect } from "react";
-import { FunnelShell } from "../components/FunnelShell";
+import { FunnelShell } from "@/components/layout/FunnelShell";
 
 export const Route = createFileRoute("/not-eligible")({
   staticData: { layout: "funnel" },

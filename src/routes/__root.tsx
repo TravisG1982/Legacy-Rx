@@ -13,12 +13,12 @@ import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import faviconAsset from "../assets/favicon.png";
-import { Header, TrustBar } from "../components/Header";
-import { Footer } from "../components/Footer";
+import { Header, TrustBar } from "@/components/layout/Header";
+import { Footer } from "@/components/layout/Footer";
 import { Toaster } from "../components/ui/sonner";
-import { purgeLegacyPromo } from "../lib/funnel-store";
+import { purgeLegacyPromo } from "@/features/assessment/funnel-store";
 
-import { purgeLegacyTrackingState } from "../lib/analytics-consent";
+import { purgeLegacyTrackingState } from "@/features/analytics/analytics-consent";
 import { publicSiteOrigin } from "../lib/site-url";
 
 const siteUrl = publicSiteOrigin(import.meta.env.VITE_SITE_URL);

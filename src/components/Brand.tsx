@@ -1,5 +1,4 @@
-import { Link } from "@tanstack/react-router";
-import logo from "../assets/legacyrx-burgundy.webp";
+import logo from "@/assets/legacyrx-burgundy.webp";
 
 export function Wordmark({ cream = false }: { cream?: boolean }) {
   return (
@@ -10,23 +9,14 @@ export function Wordmark({ cream = false }: { cream?: boolean }) {
 }
 
 export function LogoMark({ alt = "LegacyRX" }: { alt?: string }) {
-  return <img className="nav-logo-image" decoding="async" src={logo} width={600} height={147} alt={alt} />;
-}
-
-export function CtaBand() {
   return (
-    <section className="lx" style={{ paddingTop: 0 }}>
-      <div className="container-lx">
-        <div className="ctaband">
-          <h2>Start your assessment today</h2>
-          <p style={{ maxWidth: 520, margin: "0 auto 22px" }}>
-            A U.S.-licensed clinician reviews your information usually within 1 day.
-          </p>
-          <Link className="btn btn-cream btn-lg" to="/qualify">
-            Get started →
-          </Link>
-        </div>
-      </div>
-    </section>
+    <img
+      className="nav-logo-image"
+      decoding="async"
+      src={logo}
+      width={600}
+      height={147}
+      alt={alt}
+    />
   );
 }
