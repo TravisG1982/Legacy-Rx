@@ -8,6 +8,7 @@ export const ORDER_FILTERS = [
   ["order_processing", "Processing"],
   ["shipped", "Shipped"],
   ["delivered", "Delivered"],
+  ["delivery_failed", "Delivery issue"],
   ["rejected", "Not approved"],
   ["cancelled", "Canceled"],
   ["refunded", "Refunded"],
@@ -22,7 +23,7 @@ export const ADMIN_ORDER_FILTERS = [
 ] as const;
 
 export const orderProgressColumns =
-  "payment_status,refund_status,refunded_amount_cents,refund_failed,intake_submitted,consultation_completed,prescription_written,cancellation_requested,visit_outcome";
+  "payment_status,refund_status,refunded_amount_cents,refund_failed,intake_submitted,consultation_completed,prescription_written,cancellation_requested,visit_outcome,fulfillment_status,pharmacy_orders";
 
 export type OrderProgressData = Pick<
   Tables<"order_overviews">,
@@ -36,6 +37,34 @@ export type OrderProgressData = Pick<
   | "cancellation_requested"
   | "visit_outcome"
 >;
+
+export type FulfillmentProgressData = Pick<
+  Tables<"order_fulfillment_overviews">,
+  "fulfillment_status" | "pharmacy_orders"
+>;
+
+export const fulfillmentStatuses = [
+  "order_processing",
+  "shipped",
+  "delivered",
+  "delivery_failed",
+] as const;
+export const isFulfillmentStatus = (status: string) =>
+  fulfillmentStatuses.some((value) => value === status);
+
+export const trackingStatuses = [
+  "in_transit",
+  "out_for_delivery",
+  "delivered",
+  "delivery_failed",
+] as const;
+
+export const trackingStatusLabels: Record<(typeof trackingStatuses)[number], string> = {
+  in_transit: "In transit",
+  out_for_delivery: "Out for delivery",
+  delivered: "Delivered",
+  delivery_failed: "Delivery issue",
+};
 
 export const orderMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 

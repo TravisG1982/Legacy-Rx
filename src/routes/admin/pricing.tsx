@@ -1,8 +1,12 @@
-import { createFileRoute, useRouter } from "@tanstack/react-router";
+import { createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router";
 import { canViewAdminSection } from "@/features/admin/admin-navigation";
 import { adminSectionPending } from "@/features/admin/admin-pending-options";
 import { adminListPricing } from "@/features/catalog/pricing.functions";
 import type { AdminPricingRow } from "@/features/catalog/pricing-types";
+import { BrandedPricingTable } from "@/features/catalog/BrandedPricingTable";
+import { hasAdminPermission } from "@/features/admin/admin-policy";
+
+const adminRoute = getRouteApi("/admin");
 
 export const Route = createFileRoute("/admin/pricing")({
   head: () => ({
@@ -29,18 +33,22 @@ function money(n: number) {
 
 function PricingPage() {
   const pricing = Route.useLoaderData();
+  const admin = adminRoute.useLoaderData();
   if (!pricing) return <p>Pricing access is not assigned to this account.</p>;
-  return <PricingDashboard rows={pricing.rows} loadError={pricing.error} />;
+  return (
+    <PricingDashboard pricing={pricing} canEdit={hasAdminPermission(admin, "manage_pricing")} />
+  );
 }
 
 function PricingDashboard({
-  rows,
-  loadError,
+  pricing,
+  canEdit,
 }: {
-  rows: AdminPricingRow[];
-  loadError: string | null;
+  pricing: Awaited<ReturnType<typeof adminListPricing>>;
+  canEdit: boolean;
 }) {
   const router = useRouter();
+  const { monthly, rows, error } = pricing;
   return (
     <div style={{ padding: "28px 18px", maxWidth: 1080, margin: "0 auto" }}>
       <div
@@ -54,10 +62,6 @@ function PricingDashboard({
       >
         <div>
           <h1 style={{ fontSize: "1.4rem", margin: 0 }}>Product Pricing</h1>
-          <p className="lx-muted" style={{ margin: "4px 0 0", fontSize: ".85rem" }}>
-            Display prices currently come from the LegacyRX catalog in code. Editing is paused until
-            a LegacyRX-controlled pricing source is available.
-          </p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <button type="button" className="btn btn-ghost" onClick={() => router.invalidate()}>
@@ -66,7 +70,7 @@ function PricingDashboard({
         </div>
       </div>
 
-      {loadError && (
+      {error && (
         <div
           style={{
             marginTop: 16,
@@ -78,11 +82,23 @@ function PricingDashboard({
             fontSize: ".9rem",
           }}
         >
-          Could not load current prices: {loadError}
+          {error}
         </div>
       )}
 
-      <div style={{ overflowX: "auto", marginTop: 18 }}>
+      <BrandedPricingTable prices={monthly} editable={canEdit} />
+      {rows.length > 0 && <FusePricingTable rows={rows} />}
+    </div>
+  );
+}
+
+function FusePricingTable({ rows }: { rows: AdminPricingRow[] }) {
+  return (
+    <section className="mt-6" aria-labelledby="fuse-prices">
+      <h2 id="fuse-prices" className="mb-2 text-lg font-semibold">
+        FuseHealth display prices
+      </h2>
+      <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: ".9rem" }}>
           <thead>
             <tr style={{ textAlign: "left", background: "var(--cream-warm, #f7f3ee)" }}>
@@ -112,6 +128,6 @@ function PricingDashboard({
           </tbody>
         </table>
       </div>
-    </div>
+    </section>
   );
 }

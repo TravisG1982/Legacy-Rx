@@ -26,6 +26,7 @@ const fixture = vi.hoisted(() => ({
   deleteError: false,
   staffCalls: [] as Array<{ name: string; args: Record<string, unknown> }>,
   orderFilters: [] as Array<[operator: string, column: string, value: unknown]>,
+  orderRanges: [] as Array<[number, number]>,
   orderRows: [] as Array<Record<string, unknown>>,
   belugaFilters: [] as Array<[operator: string, column: string, value: unknown]>,
   belugaRows: [] as Array<Record<string, unknown>>,
@@ -94,10 +95,17 @@ vi.mock("@/integrations/supabase/client.server", () => ({
             }),
           }),
         };
-      if (table === "order_overviews") {
+      if (table === "order_fulfillment_overviews") {
         const query = {
           select: () => query,
-          neq: () => query,
+          neq: (column: string, value: unknown) => {
+            fixture.orderFilters.push(["neq", column, value]);
+            return query;
+          },
+          ilike: (column: string, value: unknown) => {
+            fixture.orderFilters.push(["ilike", column, value]);
+            return query;
+          },
           eq: (column: string, value: unknown) => {
             fixture.orderFilters.push(["eq", column, value]);
             return query;
@@ -107,7 +115,10 @@ vi.mock("@/integrations/supabase/client.server", () => ({
             return query;
           },
           order: () => query,
-          range: () => query,
+          range: (from: number, through: number) => {
+            fixture.orderRanges.push([from, through]);
+            return query;
+          },
           then: (resolve: (result: { data: unknown[]; error: null }) => unknown) =>
             Promise.resolve(resolve({ data: fixture.orderRows, error: null })),
         };
@@ -152,6 +163,10 @@ vi.mock("@/integrations/supabase/client.server", () => ({
               consultation_completed: false,
               visit_outcome: null,
               fulfillment_status: null,
+              tracking_statuses: ["delivered", "delivery_failed", "in_transit", "out_for_delivery"],
+              pharmacy_orders: [
+                { packages: [{ carrier: "Private carrier", trackerId: "private-tracker" }] },
+              ],
               refunded_amount_cents: 0,
               refund_status: "failed",
               refund_failed: true,
@@ -160,6 +175,14 @@ vi.mock("@/integrations/supabase/client.server", () => ({
           ],
           error: null,
         };
+      if (name === "export_stripe_order_references") {
+        return {
+          data: [
+            { order_number: "LRX-1", payment_intent_id: "pi_123", email: "private@example.test" },
+          ],
+          error: null,
+        };
+      }
       if (name === "delete_admin_funnel_leads") {
         if (fixture.deleteError) return { data: null, error: { code: "XX000" } };
         fixture.deleted.push(...args.p_lead_ids!);
@@ -185,7 +208,7 @@ vi.mock("@/features/checkout/stripe-checkout-config.server", () => ({
   stripeCheckoutMode: () => fixture.stripeMode,
   stripeWebhookConnection: () => ({
     mode: fixture.stripeMode,
-    stripe: {},
+    stripe: { balanceTransactions: { list: () => ({ autoPagingToArray: async () => [] }) } },
     accountId: async () => "acct_sandbox",
   }),
 }));
@@ -222,6 +245,8 @@ import * as staffFns from "./admin-staff.functions.ts?tss-serverfn-split";
 // @ts-expect-error Vite virtual module.
 import * as exportFns from "./orders/admin-order-export.functions.ts?tss-serverfn-split";
 // @ts-expect-error Vite virtual module.
+import * as financialFns from "./orders/stripe-financial-export.functions.ts?tss-serverfn-split";
+// @ts-expect-error Vite virtual module.
 import * as refundFns from "./orders/admin-order-refunds.functions.ts?tss-serverfn-split";
 
 const handlers = {
@@ -232,9 +257,12 @@ const handlers = {
   adminListPricing: priceFns.adminListPricing_createServerFn_handler,
   adminUpdatePricing: priceFns.adminUpdatePricing_createServerFn_handler,
   listAdminOrders: orderFns.listAdminOrders_createServerFn_handler,
+  refreshAdminOrderProgress: orderFns.refreshAdminOrderProgress_createServerFn_handler,
+  adminUpdateBrandedPrice: priceFns.adminUpdateBrandedPrice_createServerFn_handler,
   listAdminStaff: staffFns.listAdminStaff_createServerFn_handler,
   changeAdminStaff: staffFns.changeAdminStaff_createServerFn_handler,
   exportAdminOrders: exportFns.exportAdminOrders_createServerFn_handler,
+  exportStripeTransactions: financialFns.exportStripeTransactions_createServerFn_handler,
   submitAdminSandboxRefund: refundFns.submitAdminSandboxRefund_createServerFn_handler,
   closeAdminSandboxRefund: refundFns.closeAdminSandboxRefund_createServerFn_handler,
   resumeAdminSandboxFullRefund: refundFns.resumeAdminSandboxFullRefund_createServerFn_handler,
@@ -248,8 +276,17 @@ const payloads: Record<keyof typeof handlers, unknown> = {
   adminListPricing: undefined,
   adminUpdatePricing: { productId: "1", price: 10 },
   listAdminOrders: { search: "", status: "all", page: 1 },
+  refreshAdminOrderProgress: { search: "", status: "all", page: 1 },
+  adminUpdateBrandedPrice: { id: "wegovy-injection-1", version: 0, amountCents: 50000 },
   listAdminStaff: undefined,
   exportAdminOrders: { from: "2026-12-10", through: "2026-12-11", status: "all" },
+  exportStripeTransactions: {
+    from: "2026-12-10",
+    through: "2026-12-11",
+    kind: "all",
+    status: "all",
+    sandbox: false,
+  },
   submitAdminSandboxRefund: {
     orderId: leadId,
     requestId: "df575303-79ee-42d7-ba08-d43e9b7559a6",
@@ -317,6 +354,7 @@ beforeEach(() => {
   fixture.deleteError = false;
   fixture.staffCalls.length = 0;
   fixture.orderFilters.length = 0;
+  fixture.orderRanges.length = 0;
   fixture.orderRows.length = 0;
   fixture.belugaFilters.length = 0;
   fixture.belugaRows.length = 0;
@@ -334,6 +372,8 @@ describe("direct admin server functions", () => {
     async (name) => {
       const res = await call(name, payloads[name], false, true);
       if (name === "getAdminStatus") expect(outcome(res).state).toBe("signed_out");
+      else if (name === "refreshAdminOrderProgress")
+        expect(outcome(res)).toEqual({ forbidden: true });
       else expect(res.error).toBeTruthy();
       expect(fixture.audit).toEqual([]);
       expect(fixture.deleted).toEqual([]);
@@ -346,6 +386,8 @@ describe("direct admin server functions", () => {
       fixture.role = null;
       const res = await call(name);
       if (name === "getAdminStatus") expect(outcome(res).state).toBe("forbidden");
+      else if (name === "refreshAdminOrderProgress")
+        expect(outcome(res)).toEqual({ forbidden: true });
       else expect(res.error).toBeTruthy();
       expect(fixture.audit.at(-1)?.result).toBe("denied");
     },
@@ -363,6 +405,7 @@ describe("direct admin server functions", () => {
     expect(outcome(await call("deleteFunnelLeads")).deleted).toBe(1);
     expect(outcome(await call("adminListPricing")).authenticated).toBe(true);
     expect(outcome(await call("adminUpdatePricing")).ok).toBe(false);
+    expect((await call("adminUpdateBrandedPrice")).error).toBeTruthy();
   });
 
   it("allows owner with TOTP, then denies the next request after role revocation", async () => {
@@ -399,6 +442,7 @@ describe("direct admin server functions", () => {
     fixture.role = { ...none, view_orders: true };
     outcome(await call("listAdminOrders", data));
     expect(fixture.orderFilters).toEqual([
+      ["neq", "environment", "stripe_test"],
       ["eq", "environment", "stripe_live"],
       ["eq", "status", "paid"],
       ["eq", "payment_status", "paid"],
@@ -498,8 +542,82 @@ describe("direct admin server functions", () => {
     expect(response.result).toContain('"\'=unsafe()"');
     expect(response.result).toContain('"Refund attempt failed"');
     expect(response.result).toContain('"Yes"');
+    expect(response.result).toContain('"Delivered, Delivery issue, In transit, Out for delivery"');
     expect(response.result).not.toContain("private@example.test");
+    expect(response.result).not.toMatch(/Private carrier|private-tracker/);
     expect(fixture.audit.at(-1)).toMatchObject({ action: "export_orders", result: "success" });
+  });
+
+  it("exports separate Stripe references with the same authorization and only opaque IDs", async () => {
+    const data = { ...(payloads.exportAdminOrders as object), format: "stripe_references" };
+    fixture.role = { ...none, view_orders: true };
+    expect((await call("exportAdminOrders", data)).error).toBeTruthy();
+    fixture.role.export_orders = true;
+    const response = await call("exportAdminOrders", data);
+    expect(response.result).toBe('"Order number","Stripe Payment Intent ID"\r\n"LRX-1","pi_123"');
+    expect(fixture.audit.at(-1)).toMatchObject({
+      action: "export_stripe_order_references",
+      result: "success",
+    });
+  });
+
+  it("requires MFA and export permissions and rejects a Stripe mode mismatch", async () => {
+    fixture.role = { ...none, view_orders: true };
+    expect((await call("exportStripeTransactions")).error).toBeTruthy();
+    fixture.role.export_orders = true;
+    fixture.aal = "aal1";
+    expect((await call("exportStripeTransactions")).error).toBeTruthy();
+    fixture.aal = "aal2";
+    const live = await call("exportStripeTransactions");
+    expect(live.error).toBeUndefined();
+    expect(live.result).toContain('"Stripe balance transaction ID"');
+
+    const sandbox = { ...(payloads.exportStripeTransactions as object), sandbox: true };
+    expect((await call("exportStripeTransactions", sandbox)).error).toBeTruthy();
+    fixture.role.manage_order_refunds = true;
+    expect((await call("exportStripeTransactions", sandbox)).error).toBeTruthy();
+    fixture.stripeMode = "test";
+    expect((await call("exportStripeTransactions", sandbox)).error).toBeUndefined();
+    expect(fixture.audit.at(-1)).toMatchObject({
+      action: "export_stripe_transactions",
+      result: "success",
+    });
+  });
+
+  it("refreshes the active filtered page, including new matches, without duplicating view audits", async () => {
+    fixture.role = { ...none, view_orders: true };
+    const filter = { search: "LRX-1", status: "shipped", page: 2 };
+    fixture.orderRows = [{ id: leadId, fulfillment_status: "shipped" }];
+    expect(outcome(await call("refreshAdminOrderProgress", filter))).toMatchObject({
+      forbidden: false,
+      page: { orders: fixture.orderRows },
+    });
+    expect(fixture.orderFilters).toEqual([
+      ["neq", "environment", "stripe_test"],
+      ["ilike", "search_text", "%LRX-1%"],
+      ["eq", "fulfillment_status", "shipped"],
+    ]);
+    expect(fixture.orderRanges).toEqual([[25, 50]]);
+    fixture.orderRows = [];
+    expect(outcome(await call("refreshAdminOrderProgress", filter))).toMatchObject({
+      forbidden: false,
+      page: { orders: [] },
+    });
+    fixture.orderRows = [{ id: actorId, fulfillment_status: "shipped" }];
+    expect(outcome(await call("refreshAdminOrderProgress", filter))).toMatchObject({
+      forbidden: false,
+      page: { orders: fixture.orderRows },
+    });
+    expect(fixture.audit).toEqual([]);
+    fixture.stripeMode = "test";
+    expect(outcome(await call("refreshAdminOrderProgress", { ...filter, sandbox: true }))).toEqual({
+      forbidden: true,
+    });
+    fixture.role.manage_order_refunds = true;
+    expect(
+      outcome(await call("refreshAdminOrderProgress", { ...filter, sandbox: true })),
+    ).toMatchObject({ forbidden: false, page: { orders: fixture.orderRows } });
+    expect(fixture.orderFilters).toContainEqual(["eq", "environment", "stripe_test"]);
   });
 
   it("requires Sandbox refund permission and rejects a live Stripe connection", async () => {
@@ -630,6 +748,8 @@ describe("direct admin server functions", () => {
           state: "mfa_required",
           hasVerifiedAuthenticator: true,
         });
+      } else if (name === "refreshAdminOrderProgress") {
+        expect(outcome(res)).toEqual({ forbidden: true });
       } else expect(res.error).toBeTruthy();
     }
     expect(fixture.deleted).toEqual([]);

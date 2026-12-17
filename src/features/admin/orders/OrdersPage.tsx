@@ -4,13 +4,17 @@ import { useState, type FormEvent } from "react";
 import { AdminOrderExport } from "./AdminOrderExport";
 import { AdminOrderNotes } from "./AdminOrderNotes";
 import { AdminOrderSummary } from "./AdminOrderSummary";
+import { AdminStripeFinancialExport } from "./AdminStripeFinancialExport";
 import { AdminSandboxRefund } from "./AdminSandboxRefund";
 import { ClinicalProgress, PaymentProgress } from "@/features/orders/OrderProgress";
+import { FulfillmentProgress } from "@/features/orders/FulfillmentProgress";
+import { useVisibleOrderRefresh } from "@/features/orders/use-visible-order-refresh";
 import { belugaCreationErrorLabel } from "@/integrations/beluga/beluga-visit-diagnostics";
 import { hasAdminPermission } from "../admin-policy";
 import {
   defaultAdminOrderFilter,
   listAdminOrders,
+  refreshAdminOrderProgress,
   type AdminOrderFilter,
 } from "./admin-orders.functions";
 import {
@@ -88,20 +92,38 @@ function OrdersTable({
   canManageNotes: boolean;
 }) {
   const listOrders = useServerFn(listAdminOrders);
+  const refreshProgress = useServerFn(refreshAdminOrderProgress);
   const [result, setResult] = useState<{ filter: AdminOrderFilter; data: OrderPage }>();
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState(defaultAdminOrderFilter.status);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const filter = result?.filter ?? defaultAdminOrderFilter;
-  const { orders, hasNextPage, sandboxAvailable, visitDiagnosticsUnavailable } =
-    result?.data ?? initial;
+  const base = result?.data ?? initial;
   const sandbox = filter.sandbox === true;
+  const [refresh, setRefresh] = useState<{
+    base: OrderPage;
+    result: Awaited<ReturnType<typeof refreshAdminOrderProgress>>;
+  }>();
+  const currentRefresh = refresh?.base === base ? refresh.result : undefined;
+  const { orders, hasNextPage, sandboxAvailable, visitDiagnosticsUnavailable } =
+    currentRefresh?.forbidden === false ? currentRefresh.page : base;
+
+  useVisibleOrderRefresh(async () => {
+    if (busy || error || currentRefresh?.forbidden) return;
+    try {
+      const result = await refreshProgress({ data: filter });
+      setRefresh({ base, result });
+    } catch {
+      // Keep the last confirmed statuses during a temporary connection error.
+    }
+  });
 
   async function load(next: AdminOrderFilter) {
     setBusy(true);
     try {
       setResult({ filter: next, data: await listOrders({ data: next }) });
+      setRefresh(undefined);
       setError(false);
     } catch {
       // Drop previously returned rows when the server can no longer authorize access.
@@ -140,6 +162,7 @@ function OrdersTable({
         </div>
       )}
       {canExport && !sandbox && <AdminOrderExport />}
+      {canExport && <AdminStripeFinancialExport key={String(sandbox)} sandbox={sandbox} />}
       <form className="mb-5 flex flex-wrap items-end gap-3" onSubmit={searchOrders}>
         <label className="grid flex-1 gap-1.5 text-sm sm:min-w-64">
           Order number or email
@@ -172,6 +195,14 @@ function OrdersTable({
         <button type="submit" className="btn btn-primary min-w-32" disabled={busy}>
           {busy ? "Updating…" : "Search"}
         </button>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={busy}
+          onClick={() => void load(filter)}
+        >
+          Refresh
+        </button>
       </form>
       {filter.status === "paid_intake_unconfirmed" && (
         <p className="lx-muted mb-3 text-sm">
@@ -188,7 +219,7 @@ function OrdersTable({
           Loading orders…
         </p>
       )}
-      {error ? (
+      {error || currentRefresh?.forbidden ? (
         <p role="alert">Could not load orders. Please try again.</p>
       ) : (
         <>
@@ -209,6 +240,7 @@ function OrdersTable({
                       "Order status",
                       "Payment",
                       "Clinical updates",
+                      "Fulfillment",
                       ...(canManageNotes && !sandbox ? ["Notes"] : []),
                       ...(sandbox ? ["Sandbox refund"] : []),
                     ].map((label) => (
@@ -237,6 +269,9 @@ function OrdersTable({
                       <td className="px-3 py-3">
                         <ClinicalProgress order={order} staff />
                         {order.visitIssue && <VisitIssue issue={order.visitIssue} />}
+                      </td>
+                      <td className="px-3 py-3">
+                        {order.fulfillment_status ? <FulfillmentProgress order={order} /> : "—"}
                       </td>
                       {canManageNotes && !sandbox && (
                         <td className="px-3 py-3">

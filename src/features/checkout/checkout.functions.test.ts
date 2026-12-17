@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   getUser: vi.fn(),
   authorization: vi.fn<() => string | null>(),
   begin: vi.fn(),
+  quote: vi.fn(),
   getPayment: vi.fn(),
   visit: vi.fn(),
   getProgress: vi.fn(),
@@ -24,12 +25,18 @@ vi.mock("./stripe-checkout-config.server", () => ({
   activeStripeCheckout: (mode: string) => ({ mode }),
 }));
 vi.mock("./stripe-order-checkout.server", () => ({
+  CheckoutQuoteChanged: class CheckoutQuoteChanged extends Error {},
   startStripeOrderCheckout: mocks.begin,
+  readBrandedCheckoutQuote: mocks.quote,
   loadCheckoutForViewer: mocks.getPayment,
   loadStripeCheckoutProgress: mocks.getProgress,
 }));
-vi.mock("@/integrations/beluga/beluga-visits.server", () => ({ continueBelugaOrderVisit: mocks.visit }));
-vi.mock("@/features/assessment/assessment.server", () => ({ completedBelugaContact: mocks.contact }));
+vi.mock("@/integrations/beluga/beluga-visits.server", () => ({
+  continueBelugaOrderVisit: mocks.visit,
+}));
+vi.mock("@/features/assessment/assessment.server", () => ({
+  completedBelugaContact: mocks.contact,
+}));
 
 // @ts-expect-error Vite's server-function module has no declaration.
 import * as handlers from "./checkout.functions.ts?tss-serverfn-split";
@@ -55,6 +62,14 @@ const offer = {
   patientPreference: [
     { name: "Synthetic", strength: "N/A", quantity: "1", refills: "0", medId: "synthetic" },
   ],
+};
+const assessmentContact = {
+  firstName: "Synthetic",
+  lastName: "Tester",
+  dateOfBirth: "1990-01-01",
+  state: "Florida",
+  phone: "2025550101",
+  email,
 };
 const catalog = (mode: "test" | "live") =>
   JSON.stringify({ mode, offers: { sema: { "3": offer } } });
@@ -87,14 +102,7 @@ beforeEach(() => {
   mocks.getPayment.mockResolvedValue(payment);
   mocks.getProgress.mockResolvedValue(paidProgress);
   mocks.begin.mockResolvedValue("https://checkout.stripe.com/example");
-  mocks.contact.mockResolvedValue({
-    firstName: "Synthetic",
-    lastName: "Tester",
-    dateOfBirth: "1990-01-01",
-    state: "Florida",
-    phone: "2025550101",
-    email,
-  });
+  mocks.contact.mockResolvedValue(assessmentContact);
   vi.stubEnv("STRIPE_TEST_ALLOWED_EMAIL", email);
   vi.stubEnv("BELUGA_STAGING_API_KEY", "synthetic-test-key");
   vi.stubEnv("BELUGA_CHECKOUT_CATALOG", catalog("test"));
@@ -112,6 +120,233 @@ it("requires a verified Sandbox account and validates the configured intake befo
     { mode: "test" },
     expect.objectContaining({ userId: "owner", email }),
   );
+});
+
+it("quotes the configured monthly price and passes only the accepted offer to checkout", async () => {
+  const { brandedOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+  const priceId = "wegovy-injection-0.25";
+  const terms = brandedProviderOffer.parse({ ...offer, priceId });
+  const offerKey = brandedOfferKey(terms);
+  const data = { med: "sema", plan: "1", email };
+  vi.stubEnv(
+    "BELUGA_CHECKOUT_CATALOG",
+    JSON.stringify({
+      mode: "test",
+      offers: { sema: { "1": { ...offer, priceId } } },
+    }),
+  );
+  const quoted = { amountCents: 34900, productName: "Wegovy injection 0.25 mg", offerKey };
+  mocks.quote.mockResolvedValue(quoted);
+  const quote = await request(() => handlers.getCheckoutQuote_createServerFn_handler({ data }));
+  expect(quote.result).toEqual(quoted);
+  expect(mocks.quote).toHaveBeenCalledWith({
+    med: "sema",
+    email,
+    mode: "test",
+    userId: "owner",
+    offer: terms,
+  });
+  expect(
+    (await request(() => handlers.startCheckout_createServerFn_handler({ data }))).error,
+  ).toBeTruthy();
+  expect(mocks.begin).not.toHaveBeenCalled();
+  const start = await request(() =>
+    handlers.startCheckout_createServerFn_handler({
+      data: { ...data, quotedAmount: 34900, quotedOffer: offerKey },
+    }),
+  );
+  expect(start.result).toEqual({ url: "https://checkout.stripe.com/example" });
+  expect(mocks.begin).toHaveBeenCalledWith(
+    { mode: "test" },
+    expect.objectContaining({
+      branded: { expectedAmount: 34900, offer: terms },
+    }),
+  );
+});
+
+it.each(["offers", "monthlyOffers"] as const)(
+  "requires verified coverage before a live %s branded quote or payment",
+  async (source) => {
+    const { brandedOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+    const med = "sema";
+    const offerId = source === "monthlyOffers" ? "8b0d8fd1-872b-42bf-ae98-c63557693243" : undefined;
+    const data = { med, plan: "1", email, offerId };
+    const entry = { ...offer, priceId: "wegovy-injection-0.25" };
+    const selected = brandedProviderOffer.parse({ ...entry, offerId });
+    const quoted = {
+      amountCents: 34900,
+      productName: "Wegovy injection 0.25 mg",
+      offerKey: brandedOfferKey(selected),
+    };
+    const quote = () => request(() => handlers.getCheckoutQuote_createServerFn_handler({ data }));
+    const pay = () =>
+      request(() =>
+        handlers.startCheckout_createServerFn_handler({
+          data: { ...data, quotedAmount: quoted.amountCents, quotedOffer: quoted.offerKey },
+        }),
+      );
+    function configure(states?: string[]) {
+      vi.stubEnv(
+        "BELUGA_CHECKOUT_CATALOG",
+        JSON.stringify({
+          mode: "live",
+          ...(offerId
+            ? { monthlyOffers: { [offerId]: { ...entry, med, states } } }
+            : { offers: { [med]: { "1": { ...entry, states } } } }),
+        }),
+      );
+    }
+    mocks.mode.mockReturnValue("live");
+    vi.stubEnv("BELUGA_PRODUCTION_API_KEY", "synthetic-live-key");
+    vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "true");
+    vi.stubEnv("BELUGA_WEBHOOK_MODE", "live");
+    vi.stubEnv("BELUGA_WEBHOOK_SECRET", "synthetic-webhook-secret-for-tests");
+    mocks.quote.mockResolvedValue(quoted);
+
+    configure();
+    expect(
+      (await request(() => handlers.getCheckoutMode_createServerFn_handler({ data }))).result,
+    ).toEqual({ mode: "live", available: false });
+    expect((await quote()).error).toEqual(new Error("This plan is unavailable."));
+    expect((await pay()).error).toBeTruthy();
+    configure(["NY"]);
+    expect((await quote()).error).toEqual(new Error("This plan is unavailable in your state."));
+    expect((await pay()).error).toEqual(new Error("This plan is unavailable in your state."));
+    expect(mocks.quote).not.toHaveBeenCalled();
+    expect(mocks.begin).not.toHaveBeenCalled();
+
+    configure(["FL"]);
+    expect((await quote()).result).toEqual(quoted);
+    expect((await pay()).result).toEqual({ url: "https://checkout.stripe.com/example" });
+    expect(mocks.begin).toHaveBeenCalledExactlyOnceWith(
+      { mode: "live" },
+      expect.objectContaining({
+        branded: { expectedAmount: quoted.amountCents, offer: selected },
+      }),
+    );
+  },
+);
+
+it("quotes either monthly variant from the same assessment path and enforces its state and checkout identity", async () => {
+  const { brandedOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+  const firstId = "8b0d8fd1-872b-42bf-ae98-c63557693243";
+  const secondId = "d8ab4acf-e554-4f6e-b2be-4877b7a79919";
+  const first = { ...offer, med: "sema", priceId: "wegovy-injection-0.25", states: ["FL"] };
+  const second = {
+    ...first,
+    priceId: "wegovy-injection-0.5",
+    patientPreference: [{ ...offer.patientPreference[0], medId: "synthetic-second" }],
+  };
+  vi.stubEnv(
+    "BELUGA_CHECKOUT_CATALOG",
+    JSON.stringify({
+      mode: "test",
+      monthlyOffers: { [firstId]: first, [secondId]: second },
+    }),
+  );
+  const data = { med: "sema", plan: "1", email };
+  const quotes = [first, second].map((entry, index) => {
+    const terms = brandedProviderOffer.parse({ ...entry, offerId: [firstId, secondId][index] });
+    return {
+      amountCents: index === 0 ? 34900 : 35900,
+      productName: entry.priceId,
+      offerKey: brandedOfferKey(terms),
+    };
+  });
+  mocks.quote.mockResolvedValueOnce(quotes[0]).mockResolvedValueOnce(quotes[1]);
+  for (const [index, offerId] of [firstId, secondId].entries()) {
+    expect(
+      (
+        await request(() =>
+          handlers.getCheckoutQuote_createServerFn_handler({
+            data: { ...data, offerId },
+          }),
+        )
+      ).result,
+    ).toEqual(quotes[index]);
+  }
+  expect(
+    (
+      await request(() =>
+        handlers.startCheckout_createServerFn_handler({
+          data: {
+            ...data,
+            offerId: secondId,
+            quotedAmount: 34900,
+            quotedOffer: quotes[0].offerKey,
+          },
+        }),
+      )
+    ).error,
+  ).toBeTruthy();
+  mocks.contact.mockResolvedValueOnce({
+    state: "New York",
+    firstName: "Synthetic",
+    lastName: "Tester",
+    dateOfBirth: "1990-01-01",
+    phone: "2025550101",
+    email,
+  });
+  expect(
+    (
+      await request(() =>
+        handlers.startCheckout_createServerFn_handler({
+          data: {
+            ...data,
+            offerId: secondId,
+            quotedAmount: 35900,
+            quotedOffer: quotes[1].offerKey,
+          },
+        }),
+      )
+    ).error,
+  ).toEqual(new Error("This plan is unavailable in your state."));
+  expect(mocks.begin).not.toHaveBeenCalled();
+  const accepted = await request(() =>
+    handlers.startCheckout_createServerFn_handler({
+      data: { ...data, offerId: secondId, quotedAmount: 35900, quotedOffer: quotes[1].offerKey },
+    }),
+  );
+  expect(accepted.result).toEqual({ url: "https://checkout.stripe.com/example" });
+  expect(mocks.begin).toHaveBeenLastCalledWith(
+    { mode: "test" },
+    expect.objectContaining({
+      branded: {
+        expectedAmount: 35900,
+        offer: brandedProviderOffer.parse({ ...second, offerId: secondId }),
+      },
+    }),
+  );
+});
+
+it("requires a fresh confirmation when a same-price offer changes before payment", async () => {
+  const { brandedOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+  const original = brandedProviderOffer.parse({ ...offer, priceId: "wegovy-injection-0.25" });
+  const data = {
+    med: "sema",
+    plan: "1",
+    email,
+    quotedAmount: 34900,
+    quotedOffer: brandedOfferKey(original),
+  };
+  for (const changed of [
+    { ...original, priceId: "wegovy-injection-0.5" },
+    { ...original, pharmacyId: "new-pharmacy" },
+    offer,
+  ]) {
+    vi.stubEnv(
+      "BELUGA_CHECKOUT_CATALOG",
+      JSON.stringify({
+        mode: "test",
+        offers: { sema: { "1": changed } },
+      }),
+    );
+    const response = await request(() => handlers.startCheckout_createServerFn_handler({ data }));
+    expect(response.error).toEqual(
+      new Error("Your checkout offer changed. Refresh this page to review it before paying."),
+    );
+  }
+  expect(mocks.begin).not.toHaveBeenCalled();
 });
 
 it("uses the same checkout in live mode only with a live catalog and receiver", async () => {
@@ -150,6 +385,50 @@ it("requires an owned paid order and returns the full form link", async () => {
   expect((await intake()).result).toEqual({ state: "ready", url: formLink });
   expect(mocks.getPayment).toHaveBeenLastCalledWith(orderId, "test", { id: "owner", email });
   expect(mocks.visit).toHaveBeenCalledWith(orderId, "test", expect.any(Function));
+});
+
+it("continues a frozen branded order and never switches an older order to a newly configured treatment", async () => {
+  const branded = { ...offer, priceId: "wegovy-injection-0.25" };
+  vi.stubEnv(
+    "BELUGA_CHECKOUT_CATALOG",
+    JSON.stringify({
+      mode: "test",
+      offers: { sema: { "1": { ...branded, pharmacyId: "new-pharmacy" } } },
+    }),
+  );
+  const original = { ...payment, plan_id: "1" };
+  mocks.getPayment.mockResolvedValue(original);
+  mocks.visit.mockImplementationOnce(async (_order, _mode, loadContact) => loadContact());
+  expect((await intake()).result).toEqual({ state: "review" });
+  expect(mocks.contact).not.toHaveBeenCalled();
+
+  mocks.visit.mockResolvedValueOnce({ status: "created", formLink });
+  expect((await intake()).result).toEqual({ state: "ready", url: formLink });
+  vi.stubEnv(
+    "BELUGA_CHECKOUT_CATALOG",
+    JSON.stringify({
+      mode: "test",
+      monthlyOffers: {
+        "8b0d8fd1-872b-42bf-ae98-c63557693243": {
+          ...branded,
+          med: "sema",
+          pharmacyId: "new-pharmacy",
+        },
+      },
+      previousOffers: { sema: { "1": { ...offer, pharmacyId: "verified-legacy-pharmacy" } } },
+    }),
+  );
+  mocks.visit.mockImplementationOnce(async (_order, _mode, loadContact) => {
+    expect(await loadContact()).toMatchObject({ ...offer, pharmacyId: "verified-legacy-pharmacy" });
+    return { status: "created", formLink };
+  });
+  expect((await intake()).result).toEqual({ state: "ready", url: formLink });
+  mocks.getPayment.mockResolvedValue({ ...original, checkout_offer: branded });
+  mocks.visit.mockImplementationOnce(async (_order, _mode, loadContact) => {
+    expect(await loadContact()).toMatchObject(offer);
+    return { status: "created", formLink };
+  });
+  expect((await intake()).result).toEqual({ state: "ready", url: formLink });
 });
 
 it("keeps a paid order visible but withholds its intake link after a cancellation request", async () => {

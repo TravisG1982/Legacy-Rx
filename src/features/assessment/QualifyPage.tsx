@@ -358,6 +358,22 @@ export function QualifyPage() {
     );
   }
 
+  if (step === 3 && search.offer && search.med) {
+    return (
+      <FunnelShell pct={pct}>
+        <h2 className="qcard-title">Assessment complete</h2>
+        <Link
+          to="/start/$med"
+          params={{ med: search.med }}
+          search={{ offer: search.offer }}
+          className="btn btn-primary btn-block"
+        >
+          Continue to checkout →
+        </Link>
+      </FunnelShell>
+    );
+  }
+
   return (
     <FunnelShell pct={pct} wide={false}>
       <ReviewingResponses open={reviewing} onDone={finishReview} />

@@ -1,33 +1,38 @@
 import { useServerFn } from "@tanstack/react-start";
 import { useState, type FormEvent } from "react";
-import { exportAdminOrders, type OrderExportFilter } from "@/features/admin/orders/admin-order-export.functions";
+import {
+  exportAdminOrders,
+  type OrderExportFilter,
+} from "@/features/admin/orders/admin-order-export.functions";
 import { ORDER_FILTERS } from "@/features/orders/order-progress";
+import { downloadCsv } from "./download-csv";
 
 export function AdminOrderExport() {
   const exportOrders = useServerFn(exportAdminOrders);
   const [filter, setFilter] = useState<OrderExportFilter>({ from: "", through: "", status: "all" });
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<NonNullable<OrderExportFilter["format"]>>();
   const [error, setError] = useState("");
 
   async function download(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    setBusy(true);
+    const submitter = (event.nativeEvent as SubmitEvent).submitter;
+    const format =
+      submitter instanceof HTMLButtonElement && submitter.value === "stripe_references"
+        ? "stripe_references"
+        : "orders";
+    setBusy(format);
     setError("");
     try {
-      const csv = await exportOrders({ data: filter });
-      const url = URL.createObjectURL(
-        new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }),
+      const csv = await exportOrders({ data: { ...filter, format } });
+      downloadCsv(
+        csv,
+        `legacyrx-${format === "orders" ? "orders" : "stripe-references"}-${filter.from}-${filter.through}.csv`,
       );
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `legacyrx-orders-${filter.from}-${filter.through}.csv`;
-      link.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not export orders.");
     } finally {
-      setBusy(false);
+      setBusy(undefined);
     }
   }
 
@@ -73,10 +78,30 @@ export function AdminOrderExport() {
             ))}
           </select>
         </label>
-        <button type="submit" className="btn btn-ghost" disabled={busy}>
-          {busy ? "Exporting…" : "Export CSV"}
+        <button type="submit" className="btn btn-ghost" disabled={Boolean(busy)}>
+          {busy === "orders" ? "Exporting…" : "Export orders CSV"}
+        </button>
+        <button
+          type="submit"
+          className="btn btn-ghost"
+          disabled={Boolean(busy)}
+          value="stripe_references"
+        >
+          {busy === "stripe_references" ? "Exporting…" : "Export Stripe order references"}
         </button>
       </form>
+      <p className="lx-muted mt-2 text-sm">
+        For reconciliation, match the order references to the itemized{" "}
+        <a
+          href="https://dashboard.stripe.com/reports/balance"
+          target="_blank"
+          rel="noreferrer"
+          className="underline"
+        >
+          Stripe Balance report
+        </a>{" "}
+        by Payment Intent ID.
+      </p>
       {error && (
         <p role="alert" className="mt-2 text-sm">
           {error}

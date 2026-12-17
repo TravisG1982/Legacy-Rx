@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 let db: PGlite;
+let preMigrationOrder: string;
 const USER = "d0cb817b-997a-488c-9336-05fbf26511d5";
 const ACCOUNT = "acct_example";
 
@@ -57,6 +59,11 @@ async function claimEmail(order: string, mode = "test") {
   return rows[0];
 }
 
+function receiveBeluga(mode: string, payload: object) {
+  const fingerprint = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  return db.query("select receive_beluga_webhook($1,$2,$3)", [mode, payload, fingerprint]);
+}
+
 beforeAll(async () => {
   db = new PGlite();
   await db.exec(`
@@ -84,6 +91,13 @@ beforeAll(async () => {
     "20261216140000_allow_beluga_fulfillment_receipts.sql",
     "20261216150000_beluga_visit_creation_diagnostics.sql",
     "20261216160000_checkout_email_deliveries.sql",
+  ]) {
+    await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
+  }
+  preMigrationOrder = await reserve("pre-migration-order");
+  for (const file of [
+    "20261217120000_order_fulfillment_reporting.sql",
+    "20261217121000_branded_monthly_prices.sql",
   ]) {
     await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
   }
@@ -893,4 +907,379 @@ it("keeps the reminder queue, candidate views and cron RPC from client roles", a
   } finally {
     await db.exec("reset role");
   }
+});
+
+it("projects separate pharmacy orders and trackers without letting a late failure undo delivery", async () => {
+  const order = await reserve("fulfillment-current", "live");
+  const sandbox = await reserve("fulfillment-sandbox");
+  await apply(order, { mode: "live" });
+  await apply(sandbox);
+  await db.query("update orders set created_at = '2026-12-13T18:00:00Z' where id in ($1,$2)", [
+    order,
+    sandbox,
+  ]);
+  for (const [masterId, mode, id] of [
+    ["ship_live", "live", order],
+    ["ship_mismatched", "test", order],
+    ["ship_sandbox", "test", sandbox],
+  ]) {
+    await db.query("insert into beluga_visits(master_id,environment,order_id) values ($1,$2,$3)", [
+      masterId,
+      mode,
+      id,
+    ]);
+  }
+
+  async function receive(masterId: string, shipment: string, event: string, info?: object) {
+    const mode = masterId === "ship_live" ? "live" : "test";
+    const payload = { masterId, orderId: shipment, event, info };
+    await receiveBeluga(mode, payload);
+  }
+  const readOrder = () =>
+    db.query(
+      "select fulfillment_status, pharmacy_orders, tracking_statuses from order_fulfillment_overviews where id = $1",
+      [order],
+    );
+  await receive("ship_sandbox", "sandbox-order", "PHARMACY_ORDER_DELIVERED");
+  await receive("ship_mismatched", "wrong-mode", "PACKAGE_DELIVERY_FAILED", { trackerId: "wrong" });
+  expect((await readOrder()).rows[0]).toEqual({
+    fulfillment_status: null,
+    pharmacy_orders: [],
+    tracking_statuses: [],
+  });
+  await receive("ship_live", "pharmacy-a", "PHARMACY_ORDER_SHIPPED", {
+    tracking: "pharmacy-guess",
+    carrier: " Pharmacy Carrier ",
+  });
+  expect((await readOrder()).rows[0]).toMatchObject({
+    fulfillment_status: "shipped",
+    pharmacy_orders: [{ orderId: "pharmacy-a", carrier: "Pharmacy Carrier", packages: [] }],
+    tracking_statuses: [],
+  });
+  await receive("ship_live", "pharmacy-a", "PACKAGE_IN_TRANSIT", {
+    trackerId: "one",
+    carrier: "Package Carrier",
+  });
+  await receive("ship_live", "pharmacy-a", "PACKAGE_DELIVERED", { trackerId: "one" });
+  await receive("ship_live", "pharmacy-a", "PACKAGE_DELIVERY_FAILED", {
+    trackerId: "one",
+    carrier: " ",
+  });
+  await receive("ship_live", "pharmacy-a", "PACKAGE_IN_TRANSIT", {
+    trackerId: "two",
+    tracking: "carrier-two",
+    carrier: "Second Carrier",
+  });
+  await receive("ship_live", "pharmacy-a", "PACKAGE_DELIVERY_FAILED", { tracking: "carrier-two" });
+  await receive("ship_live", "pharmacy-a", "PACKAGE_DELIVERED");
+  await receive("ship_live", "pharmacy-b", "PHARMACY_ORDER_IN_FULFILLMENT");
+  expect((await readOrder()).rows).toEqual([
+    {
+      fulfillment_status: "delivery_failed",
+      tracking_statuses: ["delivered", "delivery_failed"],
+      pharmacy_orders: [
+        {
+          orderId: "pharmacy-a",
+          status: "delivery_failed",
+          carrier: "Pharmacy Carrier",
+          packages: [
+            { trackerId: "one", carrier: "Package Carrier", status: "delivered" },
+            { trackerId: "two", carrier: "Second Carrier", status: "delivery_failed" },
+          ],
+        },
+        { orderId: "pharmacy-b", status: "order_processing", carrier: null, packages: [] },
+      ],
+    },
+  ]);
+  const csv = await db.query(
+    "select export_admin_orders('2026-12-13','2026-12-13','delivery_failed') as exported",
+  );
+  expect(csv.rows).toMatchObject([
+    {
+      exported: [
+        {
+          order_number: "LRX-" + order,
+          fulfillment_status: "delivery_failed",
+          tracking_statuses: ["delivered", "delivery_failed"],
+        },
+      ],
+    },
+  ]);
+  expect(JSON.stringify(csv.rows)).not.toMatch(/trackerId|carrier-two|pharmacy-guess|Carrier/);
+  expect(
+    (await db.query("select admin_order_summary('2026-12-13','2026-12-13') as summary")).rows,
+  ).toMatchObject([{ summary: { orders: 1, deliveryFailed: 1 } }]);
+  expect(
+    (await db.query("select export_stripe_order_references('2026-12-13','2026-12-13') as refs"))
+      .rows,
+  ).toEqual([{ refs: [{ order_number: "LRX-" + order, payment_intent_id: "pi_" + order }] }]);
+
+  await receive("ship_live", "pharmacy-a", "PACKAGE_DELIVERED", { trackerId: "two" });
+  expect((await readOrder()).rows[0]).toMatchObject({
+    fulfillment_status: "shipped",
+    tracking_statuses: ["delivered"],
+  });
+  await receive("ship_live", "pharmacy-b", "PHARMACY_ORDER_DELIVERED");
+  expect((await readOrder()).rows[0]).toMatchObject({ fulfillment_status: "delivered" });
+});
+
+it("keeps a delivery issue visible when an older tracking payload is replayed", async () => {
+  const order = await reserve("replayed-tracker", "live");
+  await apply(order, { mode: "live" });
+  await db.query("update orders set created_at = '2026-12-11T15:00:00Z' where id = $1", [order]);
+  await db.query(
+    "insert into beluga_visits(master_id,environment,order_id) values ('replayed_tracker','live',$1)",
+    [order],
+  );
+  const transit = {
+    masterId: "replayed_tracker",
+    orderId: "replayed-order",
+    event: "PACKAGE_IN_TRANSIT",
+    info: { trackerId: "replayed-package" },
+  };
+  const failed = { ...transit, event: "PACKAGE_DELIVERY_FAILED" };
+  await receiveBeluga("live", transit);
+  await receiveBeluga("live", failed);
+  await receiveBeluga("live", transit);
+  const receipts = await db.query(
+    `update beluga_webhook_events
+     set received_at = '2026-12-11T15:01:00Z'::timestamptz + case
+       when possible_duplicate then interval '2 minutes'
+       when event = 'PACKAGE_DELIVERY_FAILED' then interval '1 minute'
+       else interval '0 minutes' end
+     where master_id = 'replayed_tracker'
+     returning possible_duplicate`,
+  );
+  expect(receipts.rows).toHaveLength(3);
+  expect(receipts.rows).toContainEqual({ possible_duplicate: true });
+  expect(
+    (
+      await db.query(
+        "select fulfillment_status, tracking_statuses from order_fulfillment_overviews where id=$1",
+        [order],
+      )
+    ).rows,
+  ).toEqual([{ fulfillment_status: "delivery_failed", tracking_statuses: ["delivery_failed"] }]);
+  expect(
+    (await db.query("select admin_order_summary('2026-12-11','2026-12-11') summary")).rows,
+  ).toMatchObject([{ summary: { deliveryFailed: 1, shipped: 0 } }]);
+  expect(
+    (
+      await db.query(
+        "select export_admin_orders('2026-12-11','2026-12-11','delivery_failed') exported",
+      )
+    ).rows,
+  ).toMatchObject([{ exported: [{ tracking_statuses: ["delivery_failed"] }] }]);
+});
+
+it("counts paid prescribed orders awaiting pharmacy and removes them at fulfillment or cancellation", async () => {
+  const day = "2026-12-14";
+  const summary = () => db.query("select admin_order_summary($1,$1) as summary", [day]);
+  const prescribed = { event: "CONSULT_CONCLUDED", visitOutcome: "prescribed" };
+  const referred = { event: "CONSULT_CONCLUDED", visitOutcome: "referred" };
+  const written = { event: "RX_WRITTEN" };
+  const canceled = { event: "CONSULT_CANCELED" };
+  const filling = { event: "PHARMACY_ORDER_IN_FULFILLMENT", orderId: "pharmacy-awaiting-test" };
+
+  function receipt(masterId: string, payload: object, mode = "live") {
+    return receiveBeluga(mode, { masterId, ...payload });
+  }
+
+  async function prepare(key: string, events: object[], { mode = "live", pay = true } = {}) {
+    const order = await reserve(key, mode);
+    await db.query("update orders set created_at=$2 where id=$1", [order, day + "T12:00:00Z"]);
+    if (pay) await apply(order, { mode });
+    await db.query("insert into beluga_visits(master_id,environment,order_id) values ($1,$2,$3)", [
+      key,
+      mode,
+      order,
+    ]);
+    for (const event of events) await receipt(key, event, mode);
+    return order;
+  }
+
+  await prepare("waiting_approved", [prescribed]);
+  await prepare("waiting_prescribed", [written]);
+  await prepare("waiting_canceled", [written, canceled]);
+  await prepare("waiting_conflicting", [written, referred]);
+  await prepare("waiting_sandbox", [written], { mode: "test" });
+  await prepare("waiting_unpaid", [written], { pay: false });
+  const expired = await prepare("waiting_expired", [], { pay: false });
+  await apply(expired, { mode: "live", outcome: "expired" });
+  await prepare("waiting_no_rx", [{ event: "FORM_SUBMITTED" }]);
+  const refunding = await prepare("waiting_refund", [written]);
+  await db.query("select claim_stripe_order_refund($1,$2,'live')", [refunding, ACCOUNT]);
+  await db.query(
+    `insert into orders (order_number,email,medication,plan_id,product_id,product_name,
+       subtotal,total,status,created_at)
+     values ('LRX-QA-FUSE-WAIT','qa-fuse@example.test','sema','1','fuse','Example',199,199,'prescribed',$1)`,
+    [day + "T12:00:00Z"],
+  );
+
+  expect((await summary()).rows).toMatchObject([
+    {
+      summary: {
+        awaitingFulfillment: 3,
+        inFulfillment: 0,
+        stripeUnpaid: 2,
+        stripeAwaitingPayment: 1,
+      },
+    },
+  ]);
+  await receipt("waiting_approved", filling);
+  await receipt("waiting_approved", filling);
+  await receipt("waiting_prescribed", canceled);
+  expect((await summary()).rows).toMatchObject([
+    { summary: { awaitingFulfillment: 1, inFulfillment: 1 } },
+  ]);
+});
+
+it("audits owner price changes, rejects stale quotes and preserves an existing amount and provider mapping", async () => {
+  const owner = "566b2844-06ed-4816-9584-98c691206374";
+  const priceId = "wegovy-injection-0.25";
+  const offer = { priceId, pharmacyId: "sandbox", patientPreference: [{ medId: "original" }] };
+  const seed = (await db.query("select count(*)::integer as count from branded_monthly_prices"))
+    .rows;
+  expect(seed).toEqual([{ count: 22 }]);
+
+  await db.query(
+    "insert into auth.users(id,email,email_confirmed_at) values ($1,'pricing-owner@example.test',now())",
+    [owner],
+  );
+  await db.query("insert into admin_roles(user_id,role) values ($1,'owner')", [owner]);
+  const update = (actor: string, version: number, cents: number) =>
+    db.query("select * from update_branded_monthly_price($1,$2,$3,$4)", [
+      actor,
+      priceId,
+      version,
+      cents,
+    ]);
+  const reserveBrand = (key: string, expected: number, terms = offer) =>
+    db.query<{ id: string }>(
+      `select reserve_branded_stripe_checkout($1,'qa@example.test','test',$2,$3,'sema',$4,$5,
+      'https://example.test/status',$6) as id`,
+      [USER, ACCOUNT, key, priceId, expected, terms],
+    );
+  const first = (await reserveBrand("brand-price-first", 34900)).rows[0]!.id;
+  await expect(update(USER, 0, 35900)).rejects.toThrow(/Owner access required/);
+  await expect(update(owner, 0, 4899)).rejects.toThrow(/check constraint/);
+  await expect(reserveBrand("brand-under-floor", 4899)).rejects.toThrow(/configuration/);
+  expect((await update(owner, 0, 35900)).rows[0]).toMatchObject({
+    version: 1,
+    amount_cents: 35900,
+  });
+  await update(owner, 0, 35900);
+  await expect(update(owner, 0, 36900)).rejects.toThrow(/Price changed/);
+  await expect(reserveBrand("brand-price-second", 34900)).rejects.toThrow(/quote changed/);
+  await expect(
+    reserveBrand("brand-price-first", 34900, { ...offer, pharmacyId: "changed" }),
+  ).rejects.toThrow(/quote changed/);
+  expect((await reserveBrand("brand-price-first", 34900)).rows).toEqual([{ id: first }]);
+  await reserve("before-brand-catalog");
+  await expect(reserveBrand("before-brand-catalog", 19900)).rejects.toThrow(/quote changed/);
+  const second = (await reserveBrand("brand-price-second", 35900)).rows[0]!.id;
+  expect(
+    (
+      await db.query(
+        `select q.amount_cents, q.checkout_offer, o.product_name
+     from stripe_order_checkout q join orders o on o.id=q.order_id
+     where q.order_id in ($1,$2) order by q.amount_cents`,
+        [first, second],
+      )
+    ).rows,
+  ).toEqual([
+    { amount_cents: 34900, checkout_offer: offer, product_name: "Wegovy injection 0.25 mg" },
+    { amount_cents: 35900, checkout_offer: offer, product_name: "Wegovy injection 0.25 mg" },
+  ]);
+  expect(
+    (await db.query("select result from admin_audit_log where object_id=$1", [priceId])).rows,
+  ).toEqual([{ result: "success" }]);
+  await db.exec("set role authenticated");
+  try {
+    await expect(db.query("select * from branded_monthly_prices")).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(update(owner, 1, 36900)).rejects.toThrow(/permission denied/);
+    await expect(
+      db.query("select export_stripe_order_references('2026-12-13','2026-12-13')"),
+    ).rejects.toThrow(/permission denied/);
+  } finally {
+    await db.exec("reset role");
+  }
+});
+
+it("accepts the previous checkout and reporting calls after both migrations", async () => {
+  expect(await reserve("pre-migration-order")).toBe(preMigrationOrder);
+  await apply(preMigrationOrder);
+  expect(
+    (
+      await db.query(
+        "select payment_status, checkout_offer from stripe_order_checkout where order_id = $1",
+        [preMigrationOrder],
+      )
+    ).rows,
+  ).toEqual([{ payment_status: "paid", checkout_offer: null }]);
+
+  // The existing app reads the same JSON fields and uses the same report signatures.
+  const legacy = await reserve("previous-report-contract", "live");
+  await apply(legacy, { mode: "live" });
+  await db.query("update orders set created_at = '2026-08-23T16:00:00Z' where id = $1", [legacy]);
+  await db.exec("set role service_role");
+  try {
+    expect(
+      (await db.query("select admin_order_summary('2026-08-23','2026-08-23') summary")).rows,
+    ).toMatchObject([{ summary: { orders: 1, stripePaid: 1, intakeUnconfirmed: 1 } }]);
+    expect(
+      (await db.query("select export_admin_orders('2026-08-23','2026-08-23','paid') exported"))
+        .rows,
+    ).toMatchObject([
+      {
+        exported: [
+          {
+            order_number: "LRX-" + legacy,
+            status: "paid",
+            payment_status: "paid",
+            fulfillment_status: null,
+            refund_status: null,
+            refunded_amount_cents: 0,
+          },
+        ],
+      },
+    ]);
+  } finally {
+    await db.exec("reset role");
+  }
+});
+
+it("takes a snapshot only for new legacy checkouts and leaves pre-migration orders intact", async () => {
+  const offer = {
+    pharmacyId: "legacy-pharmacy",
+    patientPreference: [{ medId: "legacy-medication" }],
+  };
+  const legacyCheckout = (key: string, terms = offer) =>
+    db.query<{ id: string }>(
+      `select reserve_legacy_stripe_checkout($1,'qa@example.test','test',$2,$3,'sema','1','Example',
+      19900,'https://example.test/status',$4) as id`,
+      [USER, ACCOUNT, key, terms],
+    );
+  expect((await legacyCheckout("pre-migration-order")).rows).toEqual([{ id: preMigrationOrder }]);
+  const result = await legacyCheckout("legacy-snapshot");
+  const newOrder = result.rows[0]!.id;
+  expect((await legacyCheckout("legacy-snapshot")).rows).toEqual(result.rows);
+  await expect(
+    legacyCheckout("legacy-snapshot", { ...offer, pharmacyId: "other" }),
+  ).rejects.toThrow(/Checkout quote changed/);
+  expect(
+    (
+      await db.query(
+        "select order_id,checkout_offer from stripe_order_checkout where order_id in ($1,$2)",
+        [preMigrationOrder, newOrder],
+      )
+    ).rows,
+  ).toEqual(
+    expect.arrayContaining([
+      { order_id: preMigrationOrder, checkout_offer: null },
+      { order_id: newOrder, checkout_offer: offer },
+    ]),
+  );
 });

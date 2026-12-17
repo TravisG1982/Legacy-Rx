@@ -19,10 +19,12 @@ export type AdminStatus =
 
 export function hasAdminPermission(
   admin: AdminStatus | undefined,
-  permission: AdminPermission | "manage_staff",
+  permission: AdminPermission | "manage_staff" | "manage_pricing",
 ): boolean {
   if (admin?.state !== "ready") return false;
-  return permission === "manage_staff" ? admin.role === "owner" : admin.permissions[permission];
+  if (permission === "manage_staff" || permission === "manage_pricing")
+    return admin.role === "owner";
+  return admin.permissions[permission];
 }
 
 export function effectivePermissions(role: AdminRole, flags: PermissionFlags): PermissionFlags {
