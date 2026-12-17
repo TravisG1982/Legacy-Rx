@@ -2,7 +2,9 @@ import { createMiddleware, createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { MEDS, MED_KEYS, isMedKey } from "@/features/catalog/legacyrx-data";
 import { brandedMonthlyPriceCents, stripePriceCents } from "@/features/catalog/branded-pricing";
+import type { IntakeReconciliation } from "@/integrations/beluga/beluga-visits.server";
 import { checkoutOfferId } from "./checkout-offer";
+import type { StripeCheckoutProgress } from "./stripe-order-checkout.server";
 
 const orderInput = z.object({ orderId: z.string().uuid() });
 const checkoutInput = z.object({
@@ -157,6 +159,19 @@ export const startCheckout = createServerFn({ method: "POST" })
     }
   });
 
+function intakeBlocker(progress: StripeCheckoutProgress) {
+  if (progress.cancellation_requested) return "cancellation_requested" as const;
+  if (
+    progress.payment_status !== "paid" ||
+    progress.full_refund_requested ||
+    progress.refund_status === "pending"
+  )
+    return "review" as const;
+  if (progress.intake_submitted) return "submitted" as const;
+  if (progress.consultation_completed || progress.prescription_written) return "review" as const;
+  return null;
+}
+
 export const readCheckout = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
   .validator(orderInput)
@@ -164,14 +179,25 @@ export const readCheckout = createServerFn({ method: "POST" })
     const { loadCheckoutForViewer, loadStripeCheckoutProgress } =
       await import("./stripe-order-checkout.server");
     const payment = await loadCheckoutForViewer(data.orderId, context.mode, context.viewer);
-    const progress =
+    let progress =
       payment.payment_status === "paid" || payment.payment_status === "refunded"
         ? await loadStripeCheckoutProgress(payment.order_id, context.mode)
         : null;
+    const intakeAvailable = (current: StripeCheckoutProgress | null) =>
+      current !== null && !payment.refund_requested_at && !intakeBlocker(current);
+    let reconciliation: IntakeReconciliation = "unknown";
+    if (intakeAvailable(progress)) {
+      const { reconcileBelugaOrderIntake } =
+        await import("@/integrations/beluga/beluga-visits.server");
+      reconciliation = await reconcileBelugaOrderIntake(payment.order_id, context.mode);
+      // A webhook or refund may have committed while Visit data was in flight.
+      progress = await loadStripeCheckoutProgress(payment.order_id, context.mode);
+    }
     const paymentStatus = progress?.payment_status ?? payment.payment_status;
-    const refundStatus = progress?.refund_status ?? null;
-    const refundedAmountCents = progress?.refunded_amount_cents ?? 0;
-    const cancellationRequested = progress?.cancellation_requested ?? false;
+    const intakeSubmitted = progress?.intake_submitted || reconciliation === "submitted";
+    const intakePending = intakeAvailable(progress) && !intakeSubmitted;
+    const intakeNeedsReview =
+      intakePending && (reconciliation === "retry_exhausted" || reconciliation === "review");
     return {
       mode: context.mode,
       status:
@@ -181,15 +207,13 @@ export const readCheckout = createServerFn({ method: "POST" })
             ? "abandoned"
             : paymentStatus,
       orderNumber: payment.order_number,
-      refundStatus,
-      refundedAmountCents,
+      refundStatus: progress?.refund_status ?? null,
+      refundedAmountCents: progress?.refunded_amount_cents ?? 0,
       refundFailed: progress?.refund_failed ?? false,
-      cancellationRequested,
-      canContinueIntake:
-        paymentStatus === "paid" &&
-        !payment.refund_requested_at &&
-        !cancellationRequested &&
-        refundStatus !== "pending",
+      cancellationRequested: progress?.cancellation_requested ?? false,
+      intakeSubmitted,
+      intakeNeedsReview,
+      canContinueIntake: intakePending && !intakeNeedsReview,
     };
   });
 
@@ -237,15 +261,12 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
       throw new Error("The form is unavailable for this order.");
 
     try {
-      const progress = await loadStripeCheckoutProgress(payment.order_id, mode);
-      if (progress.cancellation_requested) {
-        return { state: "cancellation_requested" as const };
-      }
-      if (progress.payment_status !== "paid" || progress.refund_status === "pending") {
-        return { state: "review" as const };
-      }
-      const visit = await continueBelugaOrderVisit(payment.order_id, mode, () =>
-        belugaCheckoutIntake(
+      const checkIntake = async () =>
+        intakeBlocker(await loadStripeCheckoutProgress(payment.order_id, mode));
+      const initialBlocker = await checkIntake();
+      if (initialBlocker) return { state: initialBlocker };
+      const visit = await continueBelugaOrderVisit(payment.order_id, mode, async () => {
+        const input = await belugaCheckoutIntake(
           mode,
           medication,
           plan,
@@ -253,10 +274,21 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
           payment.checkout_offer == null
             ? undefined
             : checkoutOfferSnapshot.parse(payment.checkout_offer),
-        ),
-      );
-      if (visit.status === "created" && visit.formLink)
+        );
+        // A retry can follow a slow Visit not found response. Check the order
+        // again before sending any patient details to Beluga.
+        if (await checkIntake()) throw new Error("The form is unavailable for this order.");
+        return input;
+      }).catch((error: unknown) => ({ error }));
+      // Even a failed visit request can race with a successful submission.
+      const currentBlocker = await checkIntake();
+      if (currentBlocker) return { state: currentBlocker };
+      if ("error" in visit) throw visit.error;
+      if (visit.intakeSubmitted) return { state: "submitted" as const };
+      if (visit.status === "created" && visit.formLink) {
         return { state: "ready" as const, url: visit.formLink };
+      }
+      if (visit.status === "retry_exhausted") return { state: "retry_exhausted" as const };
       // Without a verified link, a timeout may still have created the visit.
       if (visit.status === "uncertain") return { state: "pending" as const };
       return { state: "review" as const };

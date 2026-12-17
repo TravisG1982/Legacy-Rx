@@ -98,6 +98,7 @@ beforeAll(async () => {
   for (const file of [
     "20261217120000_order_fulfillment_reporting.sql",
     "20261217121000_branded_monthly_prices.sql",
+    "20261217130000_beluga_intake_recovery.sql",
   ]) {
     await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
   }
@@ -146,6 +147,10 @@ it("keeps visit creation diagnostics nullable, allowlisted and restricted to the
     await expect(diagnose("unfiltered vendor response")).rejects.toThrow(/check constraint/);
     await diagnose("timeout");
     expect((await read()).rows).toEqual([{ creation_error_code: "timeout", attempted: true }]);
+    await diagnose("duplicate_master_id");
+    expect((await read()).rows).toEqual([
+      { creation_error_code: "duplicate_master_id", attempted: true },
+    ]);
   } finally {
     await db.exec("reset role");
   }
@@ -771,6 +776,65 @@ async function receiveBelugaEvent(
     "a".repeat(64),
   ]);
 }
+
+it("requires a created visit with the form link cleared to record intake confirmation", async () => {
+  const order = await reserve("intake-constraints");
+  const masterId = "legacyrx_" + order;
+  await db.query("insert into beluga_visits(master_id,environment,order_id) values($1,'test',$2)", [
+    masterId,
+    order,
+  ]);
+  const confirm = () =>
+    db.query("update beluga_visits set intake_confirmed_at = now() where master_id = $1", [
+      masterId,
+    ]);
+  await expect(confirm()).rejects.toThrow(/beluga_visit_confirmed_intake_has_no_link/);
+  await db.query(
+    `update beluga_visits set creation_status = 'created', beluga_created_at = now(),
+     form_link = 'https://example.test/form' where master_id = $1`,
+    [masterId],
+  );
+  await expect(confirm()).rejects.toThrow(/beluga_visit_confirmed_intake_has_no_link/);
+  const result = await db.query(
+    `update beluga_visits set intake_confirmed_at = now(), form_link = null where master_id = $1
+     returning creation_retry_attempted, intake_confirmed_at is not null as submitted`,
+    [masterId],
+  );
+  expect(result.rows).toEqual([{ creation_retry_attempted: false, submitted: true }]);
+});
+
+it("shows same-mode API intake evidence while leaving reminder eligibility to the existing webhook rule", async () => {
+  const order = await paidOrderForReminder("intake-confirmation", 30);
+  const evidence = "evidence_" + order;
+  const progress = () =>
+    db.query("select intake_submitted, payment_status from order_overviews where id = $1", [order]);
+  const eligibility = () =>
+    db.query("select 1 from eligible_checkout_intake_reminders where order_id = $1", [order]);
+  await db.query(
+    `insert into beluga_visits (master_id, environment, order_id, creation_status, beluga_created_at, intake_confirmed_at)
+     values ($1, 'test', $2, 'created', now(), now())`,
+    ["test_" + evidence, order],
+  );
+  expect((await progress()).rows).toEqual([{ intake_submitted: false, payment_status: "paid" }]);
+  expect((await eligibility()).rows).toHaveLength(1);
+  await db.query(
+    `insert into beluga_visits (master_id, environment, order_id, creation_status, beluga_created_at, intake_confirmed_at)
+     values ($1, 'live', $2, 'created', now(), now())`,
+    [evidence, order],
+  );
+  expect((await progress()).rows).toEqual([{ intake_submitted: true, payment_status: "paid" }]);
+  expect((await eligibility()).rows).toHaveLength(1);
+  const receiptCount = () =>
+    db.query("select event from beluga_webhook_events where master_id = $1", [evidence]);
+  expect((await receiptCount()).rows).toHaveLength(0);
+  await db.query("select receive_beluga_webhook('live', $1::jsonb, $2)", [
+    JSON.stringify({ masterId: evidence, event: "FORM_SUBMITTED" }),
+    "a".repeat(64),
+  ]);
+  expect((await receiptCount()).rows).toEqual([{ event: "FORM_SUBMITTED" }]);
+  expect((await progress()).rows).toEqual([{ intake_submitted: true, payment_status: "paid" }]);
+  expect((await eligibility()).rows).toHaveLength(0);
+});
 
 it("reports a same-mode cancellation request without reclassifying the order or its payment", async () => {
   const order = await paidOrderForReminder("cancel-request", 30);

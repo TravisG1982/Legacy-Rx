@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   quote: vi.fn(),
   getPayment: vi.fn(),
   visit: vi.fn(),
+  reconcile: vi.fn(),
   getProgress: vi.fn(),
   contact: vi.fn(),
   mode: vi.fn<() => "test" | "live">(),
@@ -33,6 +34,7 @@ vi.mock("./stripe-order-checkout.server", () => ({
 }));
 vi.mock("@/integrations/beluga/beluga-visits.server", () => ({
   continueBelugaOrderVisit: mocks.visit,
+  reconcileBelugaOrderIntake: mocks.reconcile,
 }));
 vi.mock("@/features/assessment/assessment.server", () => ({
   completedBelugaContact: mocks.contact,
@@ -85,7 +87,11 @@ const paidProgress = {
   refund_status: null,
   refund_failed: false,
   refunded_amount_cents: 0,
+  full_refund_requested: false,
   cancellation_requested: false,
+  intake_submitted: false,
+  consultation_completed: false,
+  prescription_written: false,
 };
 
 beforeAll(async () => {
@@ -101,6 +107,7 @@ beforeEach(() => {
   });
   mocks.getPayment.mockResolvedValue(payment);
   mocks.getProgress.mockResolvedValue(paidProgress);
+  mocks.reconcile.mockResolvedValue("unknown");
   mocks.begin.mockResolvedValue("https://checkout.stripe.com/example");
   mocks.contact.mockResolvedValue(assessmentContact);
   vi.stubEnv("STRIPE_TEST_ALLOWED_EMAIL", email);
@@ -508,3 +515,154 @@ it("returns to the same intake after assessment expiry or an ambiguous Beluga re
   expect((await intake()).result).toEqual({ state: "review" });
   expect(mocks.begin).not.toHaveBeenCalled();
 });
+
+it("shows a confirmed submission and suppresses the form action", async () => {
+  mocks.getProgress.mockResolvedValue({ ...paidProgress, intake_submitted: true });
+  expect((await read()).result).toMatchObject({
+    intakeSubmitted: true,
+    canContinueIntake: false,
+  });
+  expect((await intake()).result).toEqual({ state: "submitted" });
+  expect(mocks.visit).not.toHaveBeenCalled();
+  expect(mocks.reconcile).not.toHaveBeenCalled();
+});
+
+it.each(["consultation_completed", "prescription_written"])(
+  "does not reopen intake after %s without a submission receipt",
+  async (milestone) => {
+    mocks.getProgress.mockResolvedValue({ ...paidProgress, [milestone]: true });
+    expect((await read()).result).toMatchObject({
+      intakeSubmitted: false,
+      canContinueIntake: false,
+    });
+    expect((await intake()).result).toEqual({ state: "review" });
+    expect(mocks.visit).not.toHaveBeenCalled();
+  },
+);
+
+it("reconciles submission when the owner returns to the paid order", async () => {
+  mocks.reconcile.mockResolvedValue("submitted");
+  expect((await read()).result).toMatchObject({
+    status: "paid",
+    intakeSubmitted: true,
+    canContinueIntake: false,
+  });
+  expect(mocks.reconcile).toHaveBeenCalledWith(orderId, "test");
+  expect(mocks.visit).not.toHaveBeenCalled();
+  expect(mocks.contact).not.toHaveBeenCalled();
+});
+
+it.each(["unknown", "retry_exhausted", "review"])(
+  "honors FORM_SUBMITTED received while reconciliation returns %s",
+  async (outcome) => {
+    mocks.reconcile.mockImplementationOnce(async () => {
+      mocks.getProgress.mockResolvedValue({ ...paidProgress, intake_submitted: true });
+      return outcome;
+    });
+    expect((await read()).result).toMatchObject({
+      status: "paid",
+      intakeSubmitted: true,
+      intakeNeedsReview: false,
+      canContinueIntake: false,
+    });
+    expect(mocks.reconcile).toHaveBeenCalledTimes(1);
+    expect(mocks.visit).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  [{ cancellation_requested: true }, { cancellationRequested: true }],
+  [{ refund_status: "pending" }, { refundStatus: "pending" }],
+  [{ full_refund_requested: true, refund_status: "failed" }, { refundStatus: "failed" }],
+  [
+    { payment_status: "refunded", refund_status: "succeeded", refunded_amount_cents: 19900 },
+    { status: "refunded", refundStatus: "succeeded", refundedAmountCents: 19900 },
+  ],
+])(
+  "uses the latest payment and cancellation state after a visit lookup (%o)",
+  async (update, expected) => {
+    mocks.reconcile.mockImplementationOnce(async () => {
+      mocks.getProgress.mockResolvedValue({ ...paidProgress, ...update });
+      return "retry_exhausted";
+    });
+    expect((await read()).result).toMatchObject({
+      ...expected,
+      intakeNeedsReview: false,
+      canContinueIntake: false,
+    });
+  },
+);
+
+it("skips reconciliation for unauthorized access and orders with a refund in flight", async () => {
+  mocks.getPayment.mockRejectedValueOnce(new Error("Order is unavailable."));
+  expect((await read()).error).toBeTruthy();
+  mocks.getProgress.mockResolvedValueOnce({ ...paidProgress, refund_status: "pending" });
+  expect((await read()).result).toMatchObject({
+    refundStatus: "pending",
+    canContinueIntake: false,
+  });
+  expect(mocks.reconcile).not.toHaveBeenCalled();
+});
+
+it("returns a support state when creation cannot be retried", async () => {
+  mocks.reconcile.mockResolvedValueOnce("retry_exhausted");
+  expect((await read()).result).toMatchObject({
+    status: "paid",
+    intakeNeedsReview: true,
+    canContinueIntake: false,
+  });
+  mocks.visit.mockResolvedValueOnce({ status: "retry_exhausted", formLink: null });
+  expect((await intake()).result).toEqual({ state: "retry_exhausted" });
+});
+
+it("hides the form action for a closed visit without claiming the form was submitted", async () => {
+  mocks.reconcile.mockResolvedValueOnce("review");
+  expect((await read()).result).toMatchObject({
+    intakeSubmitted: false,
+    intakeNeedsReview: true,
+    canContinueIntake: false,
+  });
+});
+
+it("suppresses the link if intake is confirmed during a recovery request", async () => {
+  mocks.visit.mockResolvedValueOnce({ status: "created", formLink: null, intakeSubmitted: true });
+  expect((await intake()).result).toEqual({ state: "submitted" });
+
+  mocks.visit.mockResolvedValueOnce({ status: "created", formLink });
+  mocks.getProgress
+    .mockResolvedValueOnce(paidProgress)
+    .mockResolvedValueOnce({ ...paidProgress, intake_submitted: true });
+  expect((await intake()).result).toEqual({ state: "submitted" });
+});
+
+it.each([
+  [{ intake_submitted: true }, "submitted"],
+  [{ cancellation_requested: true }, "cancellation_requested"],
+  [{ refund_status: "pending" }, "review"],
+  [{ payment_status: "refunded" }, "review"],
+] as const)(
+  "stops before a retry if the order changes during lookup (%o)",
+  async (update, state) => {
+    const post = vi.fn();
+    mocks.visit.mockImplementationOnce(async (_order, _mode, loadContact) => {
+      mocks.getProgress.mockResolvedValue({ ...paidProgress, ...update });
+      post(await loadContact());
+      return { status: "created", formLink };
+    });
+    expect((await intake()).result).toEqual({ state });
+    expect(post).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["uncertain", "retry_exhausted", "timeout"])(
+  "prioritizes a concurrent submission over %s when opening the medical form",
+  async (status) => {
+    mocks.visit.mockImplementationOnce(async () => {
+      mocks.getProgress.mockResolvedValue({ ...paidProgress, intake_submitted: true });
+      if (status === "timeout") throw new Error("Beluga visit lookup could not be verified.");
+      return { status, formLink: null };
+    });
+    expect((await intake()).result).toEqual({ state: "submitted" });
+    expect(mocks.visit).toHaveBeenCalledTimes(1);
+  },
+);

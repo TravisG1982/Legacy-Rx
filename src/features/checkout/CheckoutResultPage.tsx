@@ -52,6 +52,8 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
     refundedAmountCents?: number;
     refundFailed?: boolean;
     cancellationRequested?: boolean;
+    intakeSubmitted?: boolean;
+    intakeNeedsReview?: boolean;
     canContinueIntake?: boolean;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -114,13 +116,17 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
           (current) =>
             current && { ...current, cancellationRequested: true, canContinueIntake: false },
         );
+      } else if (visit.state === "submitted") {
+        setState(
+          (current) => current && { ...current, intakeSubmitted: true, canContinueIntake: false },
+        );
       } else if (visit.state === "assessment_required") {
         setRecoveryMed(visit.med);
       } else if (visit.state === "pending") {
         setActionError("We’re confirming your visit. Try opening the form again shortly.");
       } else {
-        setActionError(
-          "We need to check your visit before opening the form. Please contact support with your order number.",
+        setState(
+          (current) => current && { ...current, intakeNeedsReview: true, canContinueIntake: false },
         );
       }
     } catch (failure) {
@@ -162,6 +168,12 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
           {order && state.refundFailed && (
             <p className="qsub" role="alert">
               Stripe reported that a refund attempt failed.
+            </p>
+          )}
+          {order && state.intakeSubmitted && <p className="qsub">Medical form submitted.</p>}
+          {order && state.intakeNeedsReview && (
+            <p className="qsub" role="status">
+              We couldn’t open your medical form. Please contact support with your order number.
             </p>
           )}
           {order && state.status === "paid" && refundedAmountCents > 0 && (

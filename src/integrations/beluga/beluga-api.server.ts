@@ -38,17 +38,9 @@ export const belugaMasterIdSchema = z
   .max(200)
   .regex(/^[A-Za-z0-9_-]+$/);
 
-const formLinkSchema = z
-  .string()
-  .max(8192)
-  .url()
-  .refine((value) => {
-    const link = new URL(value);
-    return value.startsWith("https://") && !link.username && !link.password;
-  });
 const createdSchema = z.object({
   status: z.literal(200),
-  data: z.object({ masterId: belugaMasterIdSchema, formLink: formLinkSchema }),
+  data: z.object({ masterId: belugaMasterIdSchema, formLink: z.string().max(8192) }),
 });
 const readbackSchema = z.object({
   status: z.literal(200),
@@ -56,7 +48,9 @@ const readbackSchema = z.object({
   visitStatus: z.enum(["active", "pending", "admin", "resolved", "holding", "canceled"]),
   updateTimestamp: z.string().datetime().optional(),
   resolvedStatus: z.enum(["open", "closed"]).optional(),
+  data: z.object({ formObj: z.object({ intakeResults: z.unknown() }).optional() }).optional(),
 });
+const intakeAnswersSchema = z.array(z.object({ question: z.string().min(1), answer: z.string() }));
 const errorSchema = z.object({ status: z.literal(400), error: z.string() });
 const cancellationSchema = z.object({
   status: z.literal(200),
@@ -109,7 +103,35 @@ export function buildBelugaIntake(masterId: string, input: BelugaIntake) {
 
 type Creation =
   | { state: "created"; formLink: string }
+  | { state: "duplicate"; reason: "duplicate_master_id" }
   | { state: "uncertain" | "rejected"; reason: BelugaCreationErrorCode };
+
+export const BELUGA_REQUEST_TIMEOUT_MS = 15_000;
+
+const formOrigins = {
+  test: "https://legacyrxweightlossstaging.belugahealth.com",
+  live: "https://legacyrxweightloss.belugahealth.com",
+} as const;
+
+export function matchesBelugaForm(value: string, environment: BelugaEnvironment, masterId: string) {
+  if (!value.startsWith("https://") || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  const visits = url.searchParams.getAll("visit");
+  return (
+    url.origin === formOrigins[environment] &&
+    !url.username &&
+    !url.password &&
+    url.pathname === "/" &&
+    visits.length === 1 &&
+    visits[0] === masterId
+  );
+}
+
+export function hostedBelugaFormLink(environment: BelugaEnvironment, masterId: string) {
+  const link = new URL(formOrigins[environment]);
+  link.searchParams.set("visit", belugaMasterIdSchema.parse(masterId));
+  return link.href;
+}
 
 function belugaApiKey(environment: BelugaEnvironment) {
   return process.env[
@@ -137,7 +159,7 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
       },
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(15_000),
+      signal: init?.signal ?? AbortSignal.timeout(BELUGA_REQUEST_TIMEOUT_MS),
     });
   }
 
@@ -180,10 +202,16 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
         }
         const body: unknown = await response.json();
         const success = createdSchema.safeParse(body);
-        if (response.ok && success.success && success.data.data.masterId === payload.masterId) {
-          return { state: "created", formLink: success.data.data.formLink };
+        if (response.ok && success.success) {
+          const { masterId, formLink } = success.data.data;
+          if (masterId === payload.masterId && matchesBelugaForm(formLink, environment, masterId)) {
+            return { state: "created", formLink };
+          }
         }
         const failure = errorSchema.safeParse(body);
+        if (failure.success && failure.data.error === "Duplicate masterId") {
+          return { state: "duplicate", reason: "duplicate_master_id" };
+        }
         if (failure.success && preCreationRejections.has(failure.data.error)) {
           return { state: "rejected", reason: "request_rejected" };
         }
@@ -200,17 +228,36 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
       return { state: "uncertain", reason: response?.ok ? "invalid_response" : "http_error" };
     },
 
-    async read(masterId: string) {
+    async read(masterId: string, signal?: AbortSignal) {
       const id = belugaMasterIdSchema.safeParse(masterId);
       if (!id.success) throw new Error("Invalid Beluga visit identifier.");
       try {
-        const response = await request(`/visit/externalFetch/${id.data}`);
+        const response = await request(`/visit/externalFetch/${id.data}`, { signal });
         const body: unknown = await response.json();
         const success = readbackSchema.safeParse(body);
-        if (response.ok && success.success && success.data.masterId === id.data)
-          return success.data;
+        if (response.ok && success.success && success.data.masterId === id.data) {
+          const { data, visitStatus, resolvedStatus } = success.data;
+          const answers = intakeAnswersSchema.safeParse(data?.formObj?.intakeResults);
+          const intake = !answers.success
+            ? "unknown"
+            : answers.data.length === 0
+              ? "unsubmitted"
+              : "submitted";
+          return {
+            intake,
+            formStatus:
+              visitStatus === "resolved" || visitStatus === "canceled"
+                ? "closed"
+                : (resolvedStatus ?? "unknown"),
+          } as const;
+        }
         const failure = errorSchema.safeParse(body);
-        if (response.ok && failure.success && failure.data.error === "Visit not found") return null;
+        if (
+          (response.ok || response.status === 400) &&
+          failure.success &&
+          failure.data.error === "Visit not found"
+        )
+          return null;
       } catch {
         // Vendor errors and response bodies can contain sensitive data.
       }

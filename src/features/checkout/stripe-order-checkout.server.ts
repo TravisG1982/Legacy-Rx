@@ -32,12 +32,13 @@ export async function loadStripeOrderPayment(orderId: string, mode: StripeMode, 
 }
 
 export type StripeOrderPayment = Awaited<ReturnType<typeof loadStripeOrderPayment>>;
+export type StripeCheckoutProgress = Awaited<ReturnType<typeof loadStripeCheckoutProgress>>;
 
 export async function loadStripeCheckoutProgress(orderId: string, mode: StripeMode) {
   const progress = supabaseAdmin
     .from("order_overviews")
     .select(
-      "payment_status,refund_status,refunded_amount_cents,refund_failed,cancellation_requested",
+      "payment_status,refund_status,refunded_amount_cents,refund_failed,full_refund_requested,cancellation_requested,intake_submitted,consultation_completed,prescription_written",
     )
     .eq("id", orderId)
     .eq("environment", `stripe_${mode}`)

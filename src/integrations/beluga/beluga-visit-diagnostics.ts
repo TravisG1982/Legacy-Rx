@@ -5,6 +5,7 @@ const creationErrorLabels = {
   http_error: "Beluga returned an HTTP error.",
   invalid_response: "Beluga returned an unexpected response.",
   request_rejected: "Beluga rejected the visit request.",
+  duplicate_master_id: "Beluga reported an existing visit. Its details need verification.",
 } as const;
 
 export type BelugaCreationErrorCode = keyof typeof creationErrorLabels;
