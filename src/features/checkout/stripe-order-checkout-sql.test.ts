@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { tphMonthlyOffer } from "@/features/catalog/tph-monthly.server";
+import { belugaStateCodes } from "@/features/catalog/beluga-states";
+import { buildBelugaIntake } from "@/integrations/beluga/beluga-api.server";
 
 let db: PGlite;
 let preMigrationOrder: string;
@@ -98,6 +101,8 @@ beforeAll(async () => {
   for (const file of [
     "20261217120000_order_fulfillment_reporting.sql",
     "20261217121000_branded_monthly_prices.sql",
+    "20261217130000_beluga_intake_recovery.sql",
+    "20261217131000_beluga_consultation_booking.sql",
   ]) {
     await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
   }
@@ -146,6 +151,10 @@ it("keeps visit creation diagnostics nullable, allowlisted and restricted to the
     await expect(diagnose("unfiltered vendor response")).rejects.toThrow(/check constraint/);
     await diagnose("timeout");
     expect((await read()).rows).toEqual([{ creation_error_code: "timeout", attempted: true }]);
+    await diagnose("duplicate_master_id");
+    expect((await read()).rows).toEqual([
+      { creation_error_code: "duplicate_master_id", attempted: true },
+    ]);
   } finally {
     await db.exec("reset role");
   }
@@ -772,6 +781,117 @@ async function receiveBelugaEvent(
   ]);
 }
 
+it("keeps scheduling private and separate from intake on the matching created visit", async () => {
+  const order = await reserve("sync-consultation");
+  const masterId = "legacyrx_" + order;
+  await db.query("insert into beluga_visits(master_id,environment,order_id) values($1,'test',$2)", [
+    masterId,
+    order,
+  ]);
+  const mark = (value: string) =>
+    db.query("update beluga_visits set booking_requirement=$2 where master_id=$1", [
+      masterId,
+      value,
+    ]);
+  await expect(mark("required")).rejects.toThrow(/beluga_booking_requirement_valid/);
+  await db.query(
+    "update beluga_visits set creation_status='uncertain',creation_attempted_at=now(),booking_requirement='check' where master_id=$1",
+    [masterId],
+  );
+  await expect(mark("shared")).rejects.toThrow(/beluga_booking_requirement_valid/);
+  await db.exec("set role service_role");
+  try {
+    // A lost POST can be reconciled after the patient has submitted the form.
+    await mark("required");
+    await db.query(
+      "update beluga_visits set creation_status='created',beluga_created_at=now(), intake_confirmed_at=now() where master_id=$1",
+      [masterId],
+    );
+    const outcome = await db.query(
+      "select booking_requirement from beluga_visits where master_id=$1",
+      [masterId],
+    );
+    expect(outcome.rows).toEqual([{ booking_requirement: "required" }]);
+    const reports = await db.query("select * from order_fulfillment_overviews where id=$1", [
+      order,
+    ]);
+    expect(reports.rows[0]).toMatchObject({ intake_submitted: true });
+    expect(reports.rows[0]).not.toHaveProperty("schedule_link");
+    expect(reports.rows[0]).not.toHaveProperty("booking_requirement");
+  } finally {
+    await db.exec("reset role");
+  }
+  for (const role of ["anon", "authenticated"]) {
+    await db.exec("set role " + role);
+    try {
+      await expect(db.query("select booking_requirement from beluga_visits")).rejects.toThrow(
+        /permission denied/i,
+      );
+    } finally {
+      await db.exec("reset role");
+    }
+  }
+});
+
+it("requires a created visit with the form link cleared to record intake confirmation", async () => {
+  const order = await reserve("intake-constraints");
+  const masterId = "legacyrx_" + order;
+  await db.query("insert into beluga_visits(master_id,environment,order_id) values($1,'test',$2)", [
+    masterId,
+    order,
+  ]);
+  const confirm = () =>
+    db.query("update beluga_visits set intake_confirmed_at = now() where master_id = $1", [
+      masterId,
+    ]);
+  await expect(confirm()).rejects.toThrow(/beluga_visit_confirmed_intake_has_no_link/);
+  await db.query(
+    `update beluga_visits set creation_status = 'created', beluga_created_at = now(),
+     form_link = 'https://example.test/form' where master_id = $1`,
+    [masterId],
+  );
+  await expect(confirm()).rejects.toThrow(/beluga_visit_confirmed_intake_has_no_link/);
+  const result = await db.query(
+    `update beluga_visits set intake_confirmed_at = now(), form_link = null where master_id = $1
+     returning creation_retry_attempted, intake_confirmed_at is not null as submitted`,
+    [masterId],
+  );
+  expect(result.rows).toEqual([{ creation_retry_attempted: false, submitted: true }]);
+});
+
+it("shows same-mode API intake evidence while leaving reminder eligibility to the existing webhook rule", async () => {
+  const order = await paidOrderForReminder("intake-confirmation", 30);
+  const evidence = "evidence_" + order;
+  const progress = () =>
+    db.query("select intake_submitted, payment_status from order_overviews where id = $1", [order]);
+  const eligibility = () =>
+    db.query("select 1 from eligible_checkout_intake_reminders where order_id = $1", [order]);
+  await db.query(
+    `insert into beluga_visits (master_id, environment, order_id, creation_status, beluga_created_at, intake_confirmed_at)
+     values ($1, 'test', $2, 'created', now(), now())`,
+    ["test_" + evidence, order],
+  );
+  expect((await progress()).rows).toEqual([{ intake_submitted: false, payment_status: "paid" }]);
+  expect((await eligibility()).rows).toHaveLength(1);
+  await db.query(
+    `insert into beluga_visits (master_id, environment, order_id, creation_status, beluga_created_at, intake_confirmed_at)
+     values ($1, 'live', $2, 'created', now(), now())`,
+    [evidence, order],
+  );
+  expect((await progress()).rows).toEqual([{ intake_submitted: true, payment_status: "paid" }]);
+  expect((await eligibility()).rows).toHaveLength(1);
+  const receiptCount = () =>
+    db.query("select event from beluga_webhook_events where master_id = $1", [evidence]);
+  expect((await receiptCount()).rows).toHaveLength(0);
+  await db.query("select receive_beluga_webhook('live', $1::jsonb, $2)", [
+    JSON.stringify({ masterId: evidence, event: "FORM_SUBMITTED" }),
+    "a".repeat(64),
+  ]);
+  expect((await receiptCount()).rows).toEqual([{ event: "FORM_SUBMITTED" }]);
+  expect((await progress()).rows).toEqual([{ intake_submitted: true, payment_status: "paid" }]);
+  expect((await eligibility()).rows).toHaveLength(0);
+});
+
 it("reports a same-mode cancellation request without reclassifying the order or its payment", async () => {
   const order = await paidOrderForReminder("cancel-request", 30);
   await db.query("update orders set created_at = '2026-07-03T12:00:00Z' where id = $1", [order]);
@@ -1134,6 +1254,69 @@ it("counts paid prescribed orders awaiting pharmacy and removes them at fulfillm
   ]);
 });
 
+it("maps every seeded monthly price to a distinct TPH Favorite and reserves the displayed product", async () => {
+  const { rows } = await db.query<{
+    id: string;
+    product: string;
+    strength: string;
+    amount_cents: number;
+  }>("select id, product, strength, amount_cents from branded_monthly_prices order by id");
+  expect(rows).toHaveLength(22);
+  const ids = new Set<string>();
+  const states = Object.values(belugaStateCodes).sort();
+  expect(states).toHaveLength(51);
+  await db.exec("begin");
+  try {
+    for (const price of rows) {
+      const offer = tphMonthlyOffer(price.id)!;
+      expect([...offer.states].sort()).toEqual(states);
+      const { formObj, pharmacyId } = buildBelugaIntake("fixture", {
+        ...offer,
+        firstName: "Sample",
+        lastName: "Person",
+        phone: "2025550101",
+        state: "District of Columbia",
+        email: "qa@example.test",
+        dateOfBirth: "1990-01-01",
+      });
+      expect(pharmacyId).toBe("271328");
+      expect(formObj.state).toBe("DC");
+      expect(formObj).not.toHaveProperty("states");
+      expect(formObj.patientPreference).toHaveLength(1);
+      const [preference] = formObj.patientPreference;
+      ids.add(preference.medId);
+      const [brand, form] = price.product.split(" ");
+      expect(preference.name.split(" ")[0]).toBe(brand);
+      expect(preference.name.includes("Oral Tablet")).toBe(form === "tablet");
+      expect(preference.strength.split("/")[0]).toBe(price.strength.toUpperCase());
+      expect(preference.refills).toBe("0");
+      expect(offer.priceId).toBe(price.id);
+      const key = "monthly-" + price.id;
+      await db.query(
+        `select reserve_branded_stripe_checkout($1,'qa@example.test','test',$2,$3,'branded',$4,$5,
+          'https://example.test/status',$6)`,
+        [USER, ACCOUNT, key, price.id, price.amount_cents, offer],
+      );
+      const saved = await db.query(
+        `select q.amount_cents, q.checkout_offer, o.product_name, o.plan_id
+         from stripe_order_checkout q join orders o on o.id=q.order_id where checkout_key=$1`,
+        [key],
+      );
+      expect(saved.rows).toEqual([
+        {
+          amount_cents: price.amount_cents,
+          checkout_offer: offer,
+          product_name: price.product + " " + price.strength,
+          plan_id: "1",
+        },
+      ]);
+    }
+    expect(ids.size).toBe(22);
+  } finally {
+    await db.exec("rollback");
+  }
+});
+
 it("audits owner price changes, rejects stale quotes and preserves an existing amount and provider mapping", async () => {
   const owner = "566b2844-06ed-4816-9584-98c691206374";
   const priceId = "wegovy-injection-0.25";
@@ -1254,6 +1437,7 @@ it("accepts the previous checkout and reporting calls after both migrations", as
 it("takes a snapshot only for new legacy checkouts and leaves pre-migration orders intact", async () => {
   const offer = {
     pharmacyId: "legacy-pharmacy",
+    states: ["FL"],
     patientPreference: [{ medId: "legacy-medication" }],
   };
   const legacyCheckout = (key: string, terms = offer) =>
@@ -1266,6 +1450,9 @@ it("takes a snapshot only for new legacy checkouts and leaves pre-migration orde
   const result = await legacyCheckout("legacy-snapshot");
   const newOrder = result.rows[0]!.id;
   expect((await legacyCheckout("legacy-snapshot")).rows).toEqual(result.rows);
+  await expect(
+    legacyCheckout("legacy-snapshot", { ...offer, states: ["FL", "KS"] }),
+  ).rejects.toThrow(/Checkout quote changed/);
   await expect(
     legacyCheckout("legacy-snapshot", { ...offer, pharmacyId: "other" }),
   ).rejects.toThrow(/Checkout quote changed/);

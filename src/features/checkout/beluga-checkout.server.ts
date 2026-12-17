@@ -6,7 +6,9 @@ import {
   belugaWebhookEnvironment,
   type BelugaEnvironment,
 } from "@/integrations/beluga/beluga-webhook.server";
-import { MED_INFO, MED_KEYS, STATE_CODES, type MedKey } from "@/features/catalog/legacyrx-data";
+import { checkoutMed, checkoutTrack, type CheckoutMed } from "@/features/catalog/checkout-med";
+import { belugaStateCodes } from "@/features/catalog/beluga-states";
+import { tphMonthlyOffer, usesTphMedicine } from "@/features/catalog/tph-monthly.server";
 import { brandedPriceId } from "@/features/catalog/branded-pricing";
 import {
   checkoutAssessmentRequired,
@@ -14,43 +16,50 @@ import {
   checkoutStateUnavailable,
 } from "./checkout-offer";
 
-export const providerOffer = belugaIntakeSchema.pick({ pharmacyId: true, patientPreference: true });
+// Preserve the server-approved coverage on the order, independent of later catalog edits.
+const states = z
+  .array(z.string().refine((code) => Object.values(belugaStateCodes).includes(code)))
+  .min(1)
+  .optional();
+export const providerOffer = belugaIntakeSchema
+  .pick({
+    pharmacyId: true,
+    patientPreference: true,
+    syncStates: true,
+  })
+  .extend({ states });
 export type ProviderOffer = z.infer<typeof providerOffer>;
 export const brandedProviderOffer = providerOffer.extend({
   priceId: brandedPriceId,
   offerId: checkoutOfferId.optional(),
 });
 export const checkoutOfferSnapshot = brandedProviderOffer.partial({ priceId: true });
+type CheckoutOfferSnapshot = z.infer<typeof checkoutOfferSnapshot>;
 export type BrandedProviderOffer = z.infer<typeof brandedProviderOffer>;
-const catalogOfferSchema = checkoutOfferSnapshot.omit({ offerId: true }).extend({
-  states: z
-    .array(z.string().refine((code) => Object.values(STATE_CODES).includes(code)))
-    .min(1)
-    .optional(),
-});
-type CheckoutProviderOffer = z.infer<typeof catalogOfferSchema> & { offerId?: string };
-
-export function brandedOfferKey(offer: BrandedProviderOffer) {
-  return createHash("sha256").update(JSON.stringify(offer)).digest("hex");
-}
+const catalogOfferSchema = checkoutOfferSnapshot.omit({ offerId: true });
+const monthlyOffer = z.union([
+  z
+    .object({ priceId: brandedPriceId, states, syncStates: providerOffer.shape.syncStates })
+    .strict(),
+  catalogOfferSchema.extend({ med: checkoutMed, priceId: brandedPriceId }),
+]);
 
 const catalogSchema = z.object({
   mode: z.enum(["test", "live"]),
   offers: z.record(z.string(), z.record(z.string(), catalogOfferSchema)).optional(),
-  monthlyOffers: z
-    .record(
-      checkoutOfferId,
-      catalogOfferSchema.extend({
-        med: z.enum(MED_KEYS),
-        priceId: brandedPriceId,
-      }),
-    )
-    .optional(),
+  monthlyOffers: z.record(checkoutOfferId, monthlyOffer).optional(),
   previousOffers: z.record(z.string(), z.record(z.string(), providerOffer.strict())).optional(),
 });
 
-function checkoutCatalog(mode: BelugaEnvironment, med: MedKey) {
-  if (MED_INFO[med].track !== "glp1" || !belugaApiConfigured(mode)) return null;
+export function checkoutOfferKey(offer: CheckoutOfferSnapshot) {
+  // The database can reorder JSON keys. Use the same field order as the catalog.
+  return createHash("sha256")
+    .update(JSON.stringify(checkoutOfferSnapshot.parse(offer)))
+    .digest("hex");
+}
+
+function checkoutCatalog(mode: BelugaEnvironment, med: CheckoutMed) {
+  if (checkoutTrack(med) !== "glp1" || !belugaApiConfigured(mode)) return null;
   if (mode === "live" && belugaWebhookEnvironment() !== mode) return null;
 
   try {
@@ -63,7 +72,7 @@ function checkoutCatalog(mode: BelugaEnvironment, med: MedKey) {
 
 function catalogOffer<T>(
   offers: Record<string, Record<string, T>> | undefined,
-  med: MedKey,
+  med: CheckoutMed,
   plan: string,
 ) {
   return offers && Object.hasOwn(offers, med) && Object.hasOwn(offers[med], plan)
@@ -73,25 +82,37 @@ function catalogOffer<T>(
 
 export function belugaCheckoutOffer(
   mode: BelugaEnvironment,
-  med: MedKey,
+  med: CheckoutMed,
   plan: string,
   offerId?: string,
-): CheckoutProviderOffer | null {
+): CheckoutOfferSnapshot | null {
   const catalog = checkoutCatalog(mode, med);
   if (!catalog) return null;
-  const entry = offerId ? catalog.monthlyOffers?.[offerId] : undefined;
-  const offer = offerId
-    ? entry?.med === med && {
-        ...brandedProviderOffer.parse({ ...entry, offerId }),
-        states: entry.states,
-      }
+  if (med === "branded" && !offerId) return null;
+  const entry = offerId
+    ? catalog.monthlyOffers?.[offerId]
     : catalogOffer(catalog.offers, med, plan);
-  if (!offer) return null;
-  if (
-    offer.priceId &&
-    (plan !== "1" || offer.patientPreference.length !== 1 || (mode === "live" && !offer.states))
-  )
-    return null;
+  if (!entry || ("med" in entry && entry.med !== med)) return null;
+  if (!entry.priceId) {
+    return "patientPreference" in entry && !usesTphMedicine(entry.patientPreference) ? entry : null;
+  }
+  if (plan !== "1") return null;
+
+  const verified = tphMonthlyOffer(entry.priceId, entry.states);
+  if (!verified) return null;
+  const favorite = { ...verified, offerId, syncStates: entry.syncStates };
+  if (!("patientPreference" in entry)) {
+    // Only the live catalog can resolve a short reference to a production Favorite.
+    return mode === "live" && med === "branded" ? favorite : null;
+  }
+  if (entry.patientPreference.length !== 1) return null;
+  const offer = brandedProviderOffer.parse({ ...entry, offerId, states: verified.states });
+  if (mode === "test") {
+    if (usesTphMedicine(offer.patientPreference)) return null;
+  } else {
+    // Existing full live mappings must agree with the verified Favorite and coverage.
+    if (!entry.states || checkoutOfferKey(offer) !== checkoutOfferKey(favorite)) return null;
+  }
   return offer;
 }
 
@@ -99,25 +120,20 @@ export class AssessmentRequired extends Error {}
 export class BrandedOrderReviewRequired extends Error {}
 export class OfferUnavailableInState extends Error {}
 
-export async function validateCheckoutIntake(
-  mode: BelugaEnvironment,
-  med: MedKey,
-  plan: string,
-  email: string,
-  offer: CheckoutProviderOffer,
-) {
-  const intake = await belugaCheckoutIntake(mode, med, plan, email, offer);
-  if (offer.states && !offer.states.includes(STATE_CODES[intake.state])) {
-    throw new OfferUnavailableInState(checkoutStateUnavailable);
-  }
-}
-
 export function resolveBelugaIntakeOffer(
   mode: BelugaEnvironment,
-  med: MedKey,
+  med: CheckoutMed,
   plan: string,
-  savedOffer?: z.infer<typeof providerOffer>,
+  savedOffer?: CheckoutOfferSnapshot,
 ) {
+  // Earlier monthly snapshots can lack coverage. Do not infer it from today's catalog.
+  if (med === "branded" && (!savedOffer?.priceId || !savedOffer.offerId))
+    throw new BrandedOrderReviewRequired();
+  if (
+    savedOffer?.priceId &&
+    (plan !== "1" || !savedOffer.states || savedOffer.patientPreference.length !== 1)
+  )
+    throw new BrandedOrderReviewRequired();
   const catalog = savedOffer ? null : checkoutCatalog(mode, med);
   const configured = catalog ? catalogOffer(catalog.offers, med, plan) : null;
   // A pre-cutover order without a snapshot can use the explicitly retained pre-cutover mapping.
@@ -132,14 +148,20 @@ export function resolveBelugaIntakeOffer(
 
 export async function belugaCheckoutIntake(
   mode: BelugaEnvironment,
-  med: MedKey,
+  med: CheckoutMed,
   plan: string,
   email: string,
-  savedOffer?: ProviderOffer,
+  savedOffer?: CheckoutOfferSnapshot,
 ) {
   const offer = resolveBelugaIntakeOffer(mode, med, plan, savedOffer);
+  if (mode === "test" && usesTphMedicine(offer.patientPreference))
+    throw new BrandedOrderReviewRequired();
   const contact = await completedBelugaContact(med, email).catch(() => null);
   const intake = belugaIntakeSchema.safeParse(contact && { ...contact, ...offer });
   if (!intake.success) throw new AssessmentRequired(checkoutAssessmentRequired);
+  // The patient may have completed a fresh assessment since paying.
+  if (offer.states && !offer.states.includes(belugaStateCodes[intake.data.state])) {
+    throw new OfferUnavailableInState(checkoutStateUnavailable);
+  }
   return intake.data;
 }

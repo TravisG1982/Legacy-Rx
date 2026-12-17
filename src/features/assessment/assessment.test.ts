@@ -23,6 +23,7 @@ vi.mock("@tanstack/react-start/server", () => ({
 
 import {
   assessmentProgress,
+  completedBelugaContact,
   beginAssessment,
   clearAssessment,
   finishAssessment,
@@ -38,6 +39,29 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("assessment server gate", () => {
+  it("uses the completed weight loss assessment for branded checkout only", async () => {
+    const email = "guest@example.com";
+    const contact = {
+      firstName: "Test",
+      lastName: "Person",
+      phone: "2025550101",
+      state: "District of Columbia",
+    };
+    await beginAssessment("glp1", email, DOB, contact);
+    await expect(completedBelugaContact("branded", email)).rejects.toThrow();
+    await finishAssessment("glp1");
+    await expect(completedBelugaContact("branded", email)).resolves.toEqual({
+      ...contact,
+      email,
+      dateOfBirth: DOB,
+    });
+    await expect(completedBelugaContact("branded", "other@example.com")).rejects.toThrow();
+    await expect(requireCompletedAssessment("sema", email)).rejects.toThrow();
+    await beginAssessment("trt", email);
+    await finishAssessment("trt");
+    await expect(completedBelugaContact("branded", email)).rejects.toThrow();
+  });
+
   it("rejects checkout without both completed steps", async () => {
     await expect(requireCompletedAssessment("sema", "guest@example.com")).rejects.toThrow(
       "Complete the assessment",
@@ -149,6 +173,9 @@ describe("required answers", () => {
     expect(assessmentStep1Schema.safeParse({ ...step1, age18: "no" }).success).toBe(false);
     expect(assessmentStep1Schema.safeParse({ ...step1, onGlp1: null }).success).toBe(false);
     expect(assessmentStep1Schema.safeParse({ ...step1, state: "unknown" }).success).toBe(false);
+    const dc = { ...step1, state: "District of Columbia" };
+    expect(assessmentStep1Schema.safeParse(dc).success).toBe(true);
+    expect(assessmentStep1Schema.safeParse({ ...dc, track: "trt" }).success).toBe(false);
     expect(assessmentStep1Schema.safeParse({ ...step1, emailConsent: false }).success).toBe(false);
     expect(assessmentStep1Schema.safeParse({ ...step1, emailMarketingConsent: true }).success).toBe(
       true,

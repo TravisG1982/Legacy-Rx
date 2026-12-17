@@ -8,7 +8,12 @@ import { checkoutOfferSearch } from "@/features/checkout/checkout-offer";
 import { createFuseCheckout } from "@/integrations/fusehealth/fuse-checkout.functions";
 import { readFunnel } from "@/features/assessment/funnel-store";
 import { leadSessionId } from "@/features/leads/lead-capture";
-import { MEDS, hasFuseProgram, isMedKey, type MedKey } from "@/features/catalog/legacyrx-data";
+import { MEDS, hasFuseProgram, isMedKey } from "@/features/catalog/legacyrx-data";
+import {
+  checkoutSelection,
+  isCheckoutMed,
+  type CheckoutMed,
+} from "@/features/catalog/checkout-med";
 
 export const Route = createFileRoute("/start/$med")({
   validateSearch: (search) => checkoutOfferSearch.parse(search),
@@ -48,22 +53,20 @@ function StartVisitPage() {
   useEffect(() => {
     if (started.current) return;
     started.current = true;
-    if (!isMedKey(med)) {
+    const funnel = readFunnel();
+    const selection = checkoutSelection(med, offerId, funnel.plan);
+    if (!selection) {
       setError("This treatment isn't available online yet.");
       return;
     }
-    const funnel = readFunnel();
     const { contact } = funnel;
     if (!contact?.email) {
       setError("Complete the assessment first so we can connect your order to your account.");
       return;
     }
     const email = contact.email;
-    async function openCheckout(medication: MedKey) {
-      const plan = offerId
-        ? "1"
-        : (MEDS[medication].plans.find((option) => option.id === funnel.plan)?.id ??
-          MEDS[medication].plans[0]!.id);
+    const { plan } = selection;
+    async function openCheckout(medication: CheckoutMed) {
       const { mode, available } = await checkoutMode({ data: { med: medication, plan, offerId } });
       let sandbox = false;
       if (mode === "test") {
@@ -85,7 +88,7 @@ function StartVisitPage() {
         });
         return;
       }
-      if (offerId || !hasFuseProgram(medication)) {
+      if (offerId || medication === "branded" || !hasFuseProgram(medication)) {
         setError("This treatment isn't available online yet.");
         return;
       }
@@ -114,7 +117,7 @@ function StartVisitPage() {
       setEmbedUrl(embedUrl);
       window.location.assign(embedUrl);
     }
-    void openCheckout(med).catch(() => {
+    void openCheckout(selection.med).catch(() => {
       setError("We couldn't open checkout. Please refresh the page or try again in a minute.");
     });
   }, [med, offerId, start, checkoutMode, checkoutAccess, navigate]);
@@ -132,6 +135,8 @@ function StartVisitPage() {
   }, [embedUrl, navigate]);
 
   const name = !offerId && isMedKey(med) ? MEDS[med].co : "Your treatment";
+  const assessment =
+    isCheckoutMed(med) && (med !== "branded" || offerId) ? { med, offer: offerId } : {};
 
   return (
     <FunnelShell pct={90} wide title="Start your visit">
@@ -143,7 +148,7 @@ function StartVisitPage() {
         {error ? (
           <p className="qsub" role="alert">
             {error}{" "}
-            <Link to="/qualify" search={isMedKey(med) ? { med, offer: offerId } : {}}>
+            <Link to="/qualify" search={assessment}>
               Start assessment
             </Link>
             .

@@ -1,12 +1,14 @@
 import { createMiddleware, createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { MEDS, MED_KEYS, isMedKey } from "@/features/catalog/legacyrx-data";
+import { checkoutMed, isCheckoutMed } from "@/features/catalog/checkout-med";
 import { brandedMonthlyPriceCents, stripePriceCents } from "@/features/catalog/branded-pricing";
+import type { VisitReconciliation } from "@/integrations/beluga/beluga-visits.server";
 import { checkoutOfferId } from "./checkout-offer";
+import type { StripeCheckoutProgress } from "./stripe-order-checkout.server";
 
 const orderInput = z.object({ orderId: z.string().uuid() });
 const checkoutInput = z.object({
-  med: z.enum(MED_KEYS),
+  med: checkoutMed,
   plan: z.enum(["1", "3", "6", "12"]),
   offerId: checkoutOfferId.optional(),
 });
@@ -69,16 +71,17 @@ export const getCheckoutQuote = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
   .validator(customerCheckout)
   .handler(async ({ data, context }) => {
-    const { belugaCheckoutOffer, brandedProviderOffer, validateCheckoutIntake } =
+    const { belugaCheckoutOffer, brandedProviderOffer, belugaCheckoutIntake } =
       await import("./beluga-checkout.server");
-    const { readBrandedCheckoutQuote } = await import("./stripe-order-checkout.server");
+    const { legacyCheckoutPrice, readBrandedCheckoutQuote } =
+      await import("./stripe-order-checkout.server");
     if (context.viewer && context.viewer.email !== data.email) {
       throw new Error("Use the same email for your assessment and account.");
     }
     const offer = belugaCheckoutOffer(context.mode, data.med, data.plan, data.offerId);
     if (!offer) throw new Error("This plan is unavailable.");
     if (offer.priceId) {
-      await validateCheckoutIntake(context.mode, data.med, data.plan, data.email, offer);
+      await belugaCheckoutIntake(context.mode, data.med, data.plan, data.email, offer);
       return readBrandedCheckoutQuote({
         med: data.med,
         email: data.email,
@@ -87,10 +90,7 @@ export const getCheckoutQuote = createServerFn({ method: "POST" })
         userId: context.viewer?.id ?? null,
       });
     }
-    const product = MEDS[data.med];
-    const plan = product.plans.find(({ id }) => id === data.plan);
-    if (!plan) throw new Error("This plan is unavailable.");
-    return { amountCents: Math.round(plan.total * 100), productName: product.name, offerKey: null };
+    return { ...legacyCheckoutPrice(data.med, data.plan), offerKey: null };
   });
 
 export const startCheckout = createServerFn({ method: "POST" })
@@ -112,11 +112,11 @@ export const startCheckout = createServerFn({ method: "POST" })
     const {
       AssessmentRequired,
       belugaCheckoutOffer,
-      brandedOfferKey,
+      checkoutOfferKey,
       brandedProviderOffer,
       OfferUnavailableInState,
       providerOffer,
-      validateCheckoutIntake,
+      belugaCheckoutIntake,
     } = await import("./beluga-checkout.server");
     if (context.viewer && context.viewer.email !== data.email) {
       throw new Error("Use the same email for your assessment and account.");
@@ -125,11 +125,11 @@ export const startCheckout = createServerFn({ method: "POST" })
       const { med, plan, email, offerId, quotedAmount, quotedOffer } = data;
       const offer = belugaCheckoutOffer(context.mode, med, plan, offerId);
       if (!offer) throw new Error("This plan is unavailable.");
+      await belugaCheckoutIntake(context.mode, med, plan, email, offer);
       const brandedOffer = offer.priceId ? brandedProviderOffer.parse(offer) : null;
-      if ((quotedOffer ?? null) !== (brandedOffer ? brandedOfferKey(brandedOffer) : null)) {
+      if ((quotedOffer ?? null) !== (brandedOffer ? checkoutOfferKey(brandedOffer) : null)) {
         throw new CheckoutQuoteChanged();
       }
-      await validateCheckoutIntake(context.mode, med, plan, email, offer);
       const branded = brandedOffer
         ? { offer: brandedOffer, expectedAmount: brandedMonthlyPriceCents.parse(quotedAmount) }
         : undefined;
@@ -157,21 +157,49 @@ export const startCheckout = createServerFn({ method: "POST" })
     }
   });
 
+function intakeBlocker(progress: StripeCheckoutProgress) {
+  if (progress.cancellation_requested) return "cancellation_requested" as const;
+  if (
+    progress.payment_status !== "paid" ||
+    progress.full_refund_requested ||
+    progress.refund_status === "pending"
+  )
+    return "review" as const;
+  if (progress.intake_submitted) return "submitted" as const;
+  if (progress.consultation_completed || progress.prescription_written) return "review" as const;
+  return null;
+}
+
 export const readCheckout = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
   .validator(orderInput)
   .handler(async ({ data, context }) => {
     const { loadCheckoutForViewer, loadStripeCheckoutProgress } =
       await import("./stripe-order-checkout.server");
+    const { consultationOpen } = await import("./consultation-booking.server");
     const payment = await loadCheckoutForViewer(data.orderId, context.mode, context.viewer);
-    const progress =
+    let progress =
       payment.payment_status === "paid" || payment.payment_status === "refunded"
         ? await loadStripeCheckoutProgress(payment.order_id, context.mode)
         : null;
+    let visit: VisitReconciliation = { intake: "unknown", booking: null };
+    if (progress && !payment.refund_requested_at && consultationOpen(progress)) {
+      const { reconcileBelugaOrderVisit } =
+        await import("@/integrations/beluga/beluga-visits.server");
+      visit = await reconcileBelugaOrderVisit(
+        payment.order_id,
+        context.mode,
+        progress.intake_submitted,
+      );
+      // A webhook or refund may have committed while Visit data was in flight.
+      progress = await loadStripeCheckoutProgress(payment.order_id, context.mode);
+    }
     const paymentStatus = progress?.payment_status ?? payment.payment_status;
-    const refundStatus = progress?.refund_status ?? null;
-    const refundedAmountCents = progress?.refunded_amount_cents ?? 0;
-    const cancellationRequested = progress?.cancellation_requested ?? false;
+    const active = progress !== null && !payment.refund_requested_at && consultationOpen(progress);
+    const intakeSubmitted = progress?.intake_submitted || visit.intake === "submitted";
+    const intakePending = active && !intakeSubmitted;
+    const intakeNeedsReview =
+      intakePending && (visit.intake === "retry_exhausted" || visit.intake === "review");
     return {
       mode: context.mode,
       status:
@@ -181,16 +209,32 @@ export const readCheckout = createServerFn({ method: "POST" })
             ? "abandoned"
             : paymentStatus,
       orderNumber: payment.order_number,
-      refundStatus,
-      refundedAmountCents,
+      refundStatus: progress?.refund_status ?? null,
+      refundedAmountCents: progress?.refunded_amount_cents ?? 0,
       refundFailed: progress?.refund_failed ?? false,
-      cancellationRequested,
-      canContinueIntake:
-        paymentStatus === "paid" &&
-        !payment.refund_requested_at &&
-        !cancellationRequested &&
-        refundStatus !== "pending",
+      cancellationRequested: progress?.cancellation_requested ?? false,
+      intakeSubmitted,
+      intakeNeedsReview,
+      canContinueIntake: intakePending && !intakeNeedsReview,
+      bookingStatus: active ? visit.booking : null,
     };
+  });
+
+export const openCheckoutBooking = createServerFn({ method: "POST" })
+  .middleware([checkoutAccess])
+  .validator(orderInput)
+  .handler(async ({ data, context }) => {
+    const { loadCheckoutForViewer, loadStripeCheckoutProgress } =
+      await import("./stripe-order-checkout.server");
+    const { consultationOpen, checkBooking } = await import("./consultation-booking.server");
+    const { mode, viewer } = context;
+    const payment = await loadCheckoutForViewer(data.orderId, mode, viewer);
+    if (payment.payment_status !== "paid" || payment.refund_requested_at) return null;
+    const eligible = async () =>
+      consultationOpen(await loadStripeCheckoutProgress(payment.order_id, mode));
+    if (!(await eligible())) return null;
+    const booking = await checkBooking(payment.order_id, mode);
+    return booking && (await eligible()) ? booking : null;
   });
 
 export const resumeCheckout = createServerFn({ method: "POST" })
@@ -198,14 +242,25 @@ export const resumeCheckout = createServerFn({ method: "POST" })
   .validator(orderInput)
   .handler(async ({ data, context }) => {
     const { activeStripeCheckout } = await import("./stripe-checkout-config.server");
-    const { loadCheckoutForViewer, openStripeOrderCheckout } =
+    const { AssessmentRequired, OfferUnavailableInState } =
+      await import("./beluga-checkout.server");
+    const { loadCheckoutForViewer, openStripeOrderCheckout, CheckoutQuoteChanged } =
       await import("./stripe-order-checkout.server");
     const payment = await loadCheckoutForViewer(data.orderId, context.mode, context.viewer);
     try {
       return {
-        url: await openStripeOrderCheckout(await activeStripeCheckout(context.mode), payment),
+        url: await openStripeOrderCheckout(
+          await activeStripeCheckout(context.mode),
+          payment,
+          context.viewer?.email,
+        ),
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof OfferUnavailableInState) throw error;
+      if (error instanceof AssessmentRequired || error instanceof CheckoutQuoteChanged)
+        throw new Error(
+          "We couldn't verify the original offer. Contact support with your order number.",
+        );
       throw new Error("Could not resume checkout. Try the same order again.");
     }
   });
@@ -219,6 +274,7 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
     const {
       AssessmentRequired,
       BrandedOrderReviewRequired,
+      OfferUnavailableInState,
       belugaCheckoutIntake,
       checkoutOfferSnapshot,
     } = await import("./beluga-checkout.server");
@@ -230,33 +286,42 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
     if (
       payment.payment_status !== "paid" ||
       payment.refund_requested_at ||
-      !isMedKey(medication) ||
+      !isCheckoutMed(medication) ||
       !plan ||
       !email
     )
       throw new Error("The form is unavailable for this order.");
 
     try {
-      const progress = await loadStripeCheckoutProgress(payment.order_id, mode);
-      if (progress.cancellation_requested) {
-        return { state: "cancellation_requested" as const };
-      }
-      if (progress.payment_status !== "paid" || progress.refund_status === "pending") {
-        return { state: "review" as const };
-      }
-      const visit = await continueBelugaOrderVisit(payment.order_id, mode, () =>
-        belugaCheckoutIntake(
+      const checkIntake = async () =>
+        intakeBlocker(await loadStripeCheckoutProgress(payment.order_id, mode));
+      const initialBlocker = await checkIntake();
+      if (initialBlocker) return { state: initialBlocker };
+      const visit = await continueBelugaOrderVisit(payment.order_id, mode, async () => {
+        const saved = checkoutOfferSnapshot.nullish().safeParse(payment.checkout_offer);
+        if (!saved.success) throw new BrandedOrderReviewRequired();
+        const input = await belugaCheckoutIntake(
           mode,
           medication,
           plan,
           email,
-          payment.checkout_offer == null
-            ? undefined
-            : checkoutOfferSnapshot.parse(payment.checkout_offer),
-        ),
-      );
-      if (visit.status === "created" && visit.formLink)
+          saved.data ?? undefined,
+        );
+        // A retry can follow a slow Visit not found response. Check the order
+        // again before sending any patient details to Beluga.
+        if (await checkIntake()) throw new Error("The form is unavailable for this order.");
+        return input;
+      }).catch((error: unknown) => ({ error }));
+      // Even a failed visit request can race with a successful submission.
+      const currentBlocker = await checkIntake();
+      if (currentBlocker) return { state: currentBlocker };
+      if ("error" in visit) throw visit.error;
+      if (visit.intakeSubmitted) return { state: "submitted" as const };
+      if (visit.status === "created" && visit.formLink) {
+        if (visit.hasBookingStep) return { state: "sync" as const, url: visit.formLink };
         return { state: "ready" as const, url: visit.formLink };
+      }
+      if (visit.status === "retry_exhausted") return { state: "retry_exhausted" as const };
       // Without a verified link, a timeout may still have created the visit.
       if (visit.status === "uncertain") return { state: "pending" as const };
       return { state: "review" as const };
@@ -264,7 +329,8 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
       if (error instanceof AssessmentRequired) {
         return { state: "assessment_required" as const, med: medication };
       }
-      if (error instanceof BrandedOrderReviewRequired) return { state: "review" as const };
+      if (error instanceof BrandedOrderReviewRequired || error instanceof OfferUnavailableInState)
+        return { state: "review" as const };
       throw new Error("Could not open the medical form. Please check this same order again.");
     }
   });

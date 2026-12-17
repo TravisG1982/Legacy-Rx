@@ -1,14 +1,19 @@
 import { useEffect, useRef } from "react";
 
-const REFRESH_INTERVAL_MS = 60_000;
+export const ORDER_REFRESH_INTERVAL_MS = 60_000;
 
-export function useVisibleOrderRefresh(refresh: () => Promise<void>) {
+export function useVisibleOrderRefresh(
+  refresh: () => Promise<void>,
+  intervalMs: number | null = ORDER_REFRESH_INTERVAL_MS,
+) {
   const latestRefresh = useRef(refresh);
   useEffect(() => {
     latestRefresh.current = refresh;
   }, [refresh]);
 
   useEffect(() => {
+    if (intervalMs === null) return;
+    const delay = intervalMs;
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
@@ -16,7 +21,7 @@ export function useVisibleOrderRefresh(refresh: () => Promise<void>) {
     function schedule() {
       clearTimeout(timer);
       if (!disposed && document.visibilityState === "visible") {
-        timer = setTimeout(() => void tick(), REFRESH_INTERVAL_MS);
+        timer = setTimeout(() => void tick(), delay);
       }
     }
 
@@ -36,12 +41,19 @@ export function useVisibleOrderRefresh(refresh: () => Promise<void>) {
       if (document.visibilityState === "visible") void tick();
     }
 
+    function restored(event: PageTransitionEvent) {
+      // Back from a hosted form or calendar can restore the whole page from cache.
+      if (event.persisted) void tick();
+    }
+
     schedule();
     document.addEventListener("visibilitychange", visibilityChanged);
+    window.addEventListener("pageshow", restored);
     return () => {
       disposed = true;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibilityChanged);
+      window.removeEventListener("pageshow", restored);
     };
-  }, []);
+  }, [intervalMs]);
 }

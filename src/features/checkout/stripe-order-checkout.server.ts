@@ -1,14 +1,20 @@
 import type Stripe from "stripe";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { assessmentCheckoutKey } from "@/features/assessment/assessment.server";
-import { isMedKey, MEDS, type MedKey } from "@/features/catalog/legacyrx-data";
+import { MEDS } from "@/features/catalog/legacyrx-data";
+import { isCheckoutMed, type CheckoutMed } from "@/features/catalog/checkout-med";
 import type { StripeMode } from "./stripe-checkout-config.server";
 import {
-  brandedOfferKey,
+  AssessmentRequired,
+  belugaCheckoutOffer,
+  checkoutOfferKey,
   brandedProviderOffer,
+  checkoutOfferSnapshot,
+  belugaCheckoutIntake,
   type BrandedProviderOffer,
   type ProviderOffer,
 } from "./beluga-checkout.server";
+import { checkoutAssessmentRequired } from "./checkout-offer";
 
 export const CHECKOUT_FLOW = "legacyrx_order_checkout";
 // Stripe can prune v1 keys after 24h. Leave a margin for clock skew and request time.
@@ -32,12 +38,13 @@ export async function loadStripeOrderPayment(orderId: string, mode: StripeMode, 
 }
 
 export type StripeOrderPayment = Awaited<ReturnType<typeof loadStripeOrderPayment>>;
+export type StripeCheckoutProgress = Awaited<ReturnType<typeof loadStripeCheckoutProgress>>;
 
 export async function loadStripeCheckoutProgress(orderId: string, mode: StripeMode) {
   const progress = supabaseAdmin
     .from("order_overviews")
     .select(
-      "payment_status,refund_status,refunded_amount_cents,refund_failed,cancellation_requested",
+      "status,payment_status,refund_status,refunded_amount_cents,refund_failed,full_refund_requested,cancellation_requested,intake_submitted,consultation_completed,prescription_written",
     )
     .eq("id", orderId)
     .eq("environment", `stripe_${mode}`)
@@ -77,7 +84,7 @@ export async function loadCheckoutForViewer(
     // A guest can resume in the original browser with the encrypted assessment.
     // After it expires, a verified account with the order email can recover access.
     const { medication, email } = payment;
-    if (!viewer && payment.user_id === null && email && isMedKey(medication)) {
+    if (!viewer && payment.user_id === null && email && isCheckoutMed(medication)) {
       const key = await assessmentCheckoutKey(medication, email).catch(() => null);
       if (key && key === payment.checkout_key) return payment;
     }
@@ -87,12 +94,22 @@ export async function loadCheckoutForViewer(
 
 export class CheckoutQuoteChanged extends Error {}
 
+export function legacyCheckoutPrice(med: CheckoutMed, plan: string) {
+  if (med === "branded") throw new Error("This plan is unavailable.");
+  const product = MEDS[med];
+  const price = product.plans.find((option) => option.id === plan)?.total;
+  const amountCents = Math.round((price ?? 0) * 100);
+  if (!Number.isSafeInteger(amountCents) || amountCents <= 0)
+    throw new Error("This plan is unavailable.");
+  return { amountCents, productName: product.name };
+}
+
 export async function startStripeOrderCheckout(
   account: StripePaymentAccount & { origin: string },
   input: {
     userId: string | null;
     email: string;
-    med: MedKey;
+    med: CheckoutMed;
     plan: string;
     resultPath: string;
     quotedAmount?: number;
@@ -102,10 +119,6 @@ export async function startStripeOrderCheckout(
 ) {
   const { email, med, plan } = input;
   const checkoutKey = await assessmentCheckoutKey(med, email);
-  const product = MEDS[med];
-  const price = product.plans.find((option) => option.id === plan)?.total;
-  const amount = Math.round((price ?? 0) * 100);
-  if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("This plan is unavailable.");
   const result = new URL(input.resultPath, account.origin);
   if (result.origin !== account.origin) throw new Error("Invalid checkout result URL.");
 
@@ -119,12 +132,22 @@ export async function startStripeOrderCheckout(
     p_result_url: result.href,
   };
   const { branded, legacyOffer } = input;
-  const legacyReservation = {
-    ...reservation,
-    p_plan: plan,
-    p_product_name: product.name,
-    p_amount_cents: amount,
-  };
+  function reserveLegacy() {
+    const { amountCents, productName } = legacyCheckoutPrice(med, plan);
+    const legacyReservation = {
+      ...reservation,
+      p_plan: plan,
+      p_product_name: productName,
+      p_amount_cents: amountCents,
+    };
+    return legacyOffer
+      ? supabaseAdmin.rpc("reserve_legacy_stripe_checkout", {
+          ...legacyReservation,
+          p_offer: legacyOffer,
+        })
+      : supabaseAdmin.rpc("reserve_stripe_order_checkout", legacyReservation);
+  }
+  if (branded && plan !== "1") throw new CheckoutQuoteChanged();
   const { data: orderId, error } = branded
     ? await supabaseAdmin.rpc("reserve_branded_stripe_checkout", {
         ...reservation,
@@ -132,34 +155,32 @@ export async function startStripeOrderCheckout(
         p_expected_amount_cents: branded.expectedAmount,
         p_offer: branded.offer,
       })
-    : legacyOffer
-      ? await supabaseAdmin.rpc("reserve_legacy_stripe_checkout", {
-          ...legacyReservation,
-          p_offer: legacyOffer,
-        })
-      : await supabaseAdmin.rpc("reserve_stripe_order_checkout", legacyReservation);
+    : await reserveLegacy();
   if (error?.code === "40001") throw new CheckoutQuoteChanged();
   if (error || !orderId) throw new Error("Could not reserve the checkout order.");
   const payment = await loadStripeOrderPayment(orderId, account.mode, input.userId ?? undefined);
-  if (
-    !branded &&
-    (brandedProviderOffer.safeParse(payment.checkout_offer).success ||
-      (input.quotedAmount !== undefined && payment.amount_cents !== input.quotedAmount))
-  ) {
+  const saved = brandedProviderOffer.safeParse(payment.checkout_offer);
+  const expectedAmount = branded?.expectedAmount ?? input.quotedAmount;
+  if (expectedAmount !== undefined && payment.amount_cents !== expectedAmount)
+    throw new CheckoutQuoteChanged();
+  if (branded) {
+    if (!saved.success || checkoutOfferKey(saved.data) !== checkoutOfferKey(branded.offer))
+      throw new CheckoutQuoteChanged();
+  } else if (saved.success) {
     throw new CheckoutQuoteChanged();
   }
-  return openStripeOrderCheckout(account, payment);
+  return openStripeOrderCheckout(account, payment, email);
 }
 
 export async function readBrandedCheckoutQuote(input: {
-  med: MedKey;
+  med: CheckoutMed;
   email: string;
   mode: StripeMode;
   offer: BrandedProviderOffer;
   userId: string | null;
 }) {
   const { med, email, mode, offer, userId } = input;
-  const offerKey = brandedOfferKey(offer);
+  const offerKey = checkoutOfferKey(offer);
   const checkoutKey = await assessmentCheckoutKey(med, email);
   const { data: reservation, error } = await supabaseAdmin
     .from("stripe_order_checkout")
@@ -175,7 +196,7 @@ export async function readBrandedCheckoutQuote(input: {
       reservation.orders.medication !== med ||
       reservation.orders.plan_id !== "1" ||
       !saved.success ||
-      brandedOfferKey(saved.data) !== offerKey
+      checkoutOfferKey(saved.data) !== offerKey
     ) {
       throw new Error("This order does not match the selected plan or account.");
     }
@@ -198,18 +219,39 @@ export async function readBrandedCheckoutQuote(input: {
   };
 }
 
+// A reservation can outlive a failed Session create. Resume must verify the same
+// offer and assessment before it can issue another idempotent Stripe request.
+async function checkReservedOffer(
+  mode: StripeMode,
+  payment: StripeOrderPayment,
+  viewerEmail?: string,
+) {
+  const { medication, plan_id: plan, checkout_offer } = payment;
+  // Sandbox orders contain a synthetic email. The assessment uses the verified account email.
+  const email = mode === "test" ? viewerEmail : payment.email;
+  const saved = checkoutOfferSnapshot.nullish().parse(checkout_offer);
+  if (!saved?.priceId && medication !== "branded" && !saved?.states) return;
+  if (
+    !saved ||
+    !isCheckoutMed(medication) ||
+    !email ||
+    (medication === "branded" && !saved.priceId) ||
+    (saved.priceId && plan !== "1")
+  )
+    throw new CheckoutQuoteChanged();
+  const current = belugaCheckoutOffer(mode, medication, plan, saved.offerId);
+  if (!current || checkoutOfferKey(current) !== checkoutOfferKey(saved))
+    throw new CheckoutQuoteChanged();
+  const key = await assessmentCheckoutKey(medication, email).catch(() => null);
+  if (!key || key !== payment.checkout_key)
+    throw new AssessmentRequired(checkoutAssessmentRequired);
+  await belugaCheckoutIntake(mode, medication, plan, email, saved);
+}
+
 export async function openStripeOrderCheckout(
   account: StripePaymentAccount,
-  payment: Pick<
-    StripeOrderPayment,
-    | "stripe_account_id"
-    | "result_url"
-    | "order_id"
-    | "payment_status"
-    | "stripe_session_id"
-    | "created_at"
-    | "amount_cents"
-  >,
+  payment: StripeOrderPayment,
+  viewerEmail?: string,
 ) {
   if (account.accountId !== payment.stripe_account_id)
     throw new Error("Stripe account does not match the order.");
@@ -225,6 +267,7 @@ export async function openStripeOrderCheckout(
     if (Date.now() - Date.parse(payment.created_at) >= STRIPE_WRITE_RETRY_MS) {
       throw new Error("The first checkout attempt must be reconciled before retrying.");
     }
+    await checkReservedOffer(account.mode, payment, viewerEmail);
     const cancel = new URL(result);
     cancel.searchParams.set("cancelled", "true");
     session = await stripe.checkout.sessions.create(

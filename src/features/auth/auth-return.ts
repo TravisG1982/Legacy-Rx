@@ -1,4 +1,5 @@
 import { isMedKey, type MedKey } from "@/features/catalog/legacyrx-data";
+import { isCheckoutMed, type CheckoutMed } from "@/features/catalog/checkout-med";
 import { isAdminSectionPath, type AdminSectionPath } from "@/features/admin/admin-navigation";
 import { checkoutOfferId } from "@/features/checkout/checkout-offer";
 
@@ -23,7 +24,7 @@ export type AuthReturnRoute =
   | "/account"
   | typeof accountSettingsPath
   | `/checkout/${MedKey}`
-  | `/checkout/${MedKey}?offer=${string}`
+  | `/checkout/${CheckoutMed}?offer=${string}`
   | `/checkout/result?order=${string}`;
 
 export function authRedirectUrl(origin: string): string {
@@ -34,7 +35,7 @@ export function allowedAuthReturn(value: string | null): AuthReturnRoute {
   const med = value?.match(/^\/checkout\/([a-z_]+)$/)?.[1];
   if (med && isMedKey(med)) return `/checkout/${med}`;
   const explicit = value?.match(/^\/checkout\/([a-z_]+)\?offer=([0-9a-f-]{36})$/);
-  if (explicit && isMedKey(explicit[1]) && checkoutOfferId.safeParse(explicit[2]).success) {
+  if (explicit && isCheckoutMed(explicit[1]) && checkoutOfferId.safeParse(explicit[2]).success) {
     return `/checkout/${explicit[1]}?offer=${explicit[2]}`;
   }
   const order = value?.match(/^\/checkout\/result\?order=([0-9a-f-]{36})$/i)?.[1];

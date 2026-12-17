@@ -25,6 +25,7 @@ let tab: TestTab;
 beforeEach(() => {
   tab = new TestTab();
   vi.stubGlobal("document", tab);
+  vi.stubGlobal("window", new EventTarget());
   vi.useFakeTimers();
 });
 afterEach(() => {
@@ -47,6 +48,34 @@ it("refreshes after one visible minute, pauses while hidden, and catches up on r
   expect(refresh).toHaveBeenCalledTimes(2);
   await vi.advanceTimersByTimeAsync(60_000);
   expect(refresh).toHaveBeenCalledTimes(3);
+});
+
+it("checks immediately on a cached return without duplicating the visibility refresh", async () => {
+  const refresh = vi.fn(async () => {});
+  useVisibleOrderRefresh(refresh);
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: false }));
+  expect(refresh).not.toHaveBeenCalled();
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  tab.show(true);
+  expect(refresh).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(refresh).toHaveBeenCalledTimes(2);
+});
+
+it("uses short checks only while visible and stays idle when disabled", async () => {
+  const refresh = vi.fn(async () => {});
+  useVisibleOrderRefresh(refresh, 2000);
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(refresh).toHaveBeenCalledTimes(2);
+  tab.show(false);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(refresh).toHaveBeenCalledTimes(2);
+  effects.cleanup?.();
+  useVisibleOrderRefresh(refresh, null);
+  tab.show(true);
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(refresh).toHaveBeenCalledTimes(2);
 });
 
 it("does not overlap requests or restart its timer after unmounting during a refresh", async () => {

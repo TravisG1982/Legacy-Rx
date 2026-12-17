@@ -18,6 +18,7 @@ import { EMAIL_RE, commitStep1, focusFirstStep1Error, validateStep1Fields, type 
 import { getAssessmentProgress, invalidateAssessment, submitAssessmentStep1, submitAssessmentStep2 } from "./assessment.functions";
 import { dateOfBirthStatus } from "./date-of-birth";
 import { getCheckoutAccessMode } from "@/features/checkout/checkout.functions";
+import { belugaStates } from "@/features/catalog/beluga-states";
 
 const route = getRouteApi("/qualify");
 
@@ -46,6 +47,7 @@ const money = (n: number) =>
 export function QualifyPage() {
   const navigate = useNavigate({ from: "/qualify" });
   const search = route.useSearch();
+  const availableStates = search.med === "branded" ? belugaStates : STATES;
   const requestedTrack: Track = search.order ? "glp1" : (search.track ?? "glp1");
   // A program with no orderable products falls back to weight loss.
   const track: Track = medsForTrack(requestedTrack).length ? requestedTrack : "glp1";
@@ -164,7 +166,7 @@ export function QualifyPage() {
     const contact = saved.contact;
     const answers = saved.answers;
     if (contact) {
-      setState(contact.state ?? "");
+      setState(contact.state && availableStates.includes(contact.state) ? contact.state : "");
       setFirstName(contact.firstName ?? "");
       setLastName(contact.lastName ?? "");
       setEmail(contact.email ?? "");
@@ -183,11 +185,12 @@ export function QualifyPage() {
       setNone(answers.none ?? false);
       setConds(new Set(answers.conditions ?? []));
     }
+    if (search.med === "branded") return;
     const wanted = search.med && MED_INFO[search.med].track === track ? search.med : saved.med;
     const startMed = MED_INFO[wanted]?.track === track ? wanted : trackMeds[0]!;
     setMed(startMed);
     setPlan(MEDS[startMed].plans.some((p) => p.id === saved.plan) && startMed === saved.med ? saved.plan : defaultPlan(startMed));
-  }, [search.med, track, trackMeds]);
+  }, [availableStates, search.med, track, trackMeds]);
 
   // Record the lead as soon as someone starts typing, even if they never
   // click Continue (those stay marked "unregistered").
@@ -420,7 +423,7 @@ export function QualifyPage() {
               className={errors1.state ? "invalid" : undefined}
             >
               <option value="" disabled>Select your state</option>
-              {STATES.map((s) => <option key={s}>{s}</option>)}
+              {availableStates.map((s) => <option key={s}>{s}</option>)}
             </select>
             {errors1.state && <div className="field-error">{errors1.state}</div>}
           </div>

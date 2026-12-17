@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { dateOfBirthStatus } from "./date-of-birth";
+import { belugaStates } from "@/features/catalog/beluga-states";
 import {
   CONTRAINDICATIONS,
   HORMONE_CONTRAINDICATIONS,
@@ -12,7 +13,7 @@ export const assessmentTrackSchema = z.enum(["glp1", ...PROGRAM_TRACKS]);
 export const assessmentStep1Schema = z
   .object({
     track: assessmentTrackSchema,
-    state: z.string().refine((value) => STATES.includes(value), "Select a valid state."),
+    state: z.string(),
     firstName: z.string().trim().min(1).max(100),
     lastName: z.string().trim().min(1).max(100),
     email: z.string().trim().email().max(255),
@@ -25,6 +26,10 @@ export const assessmentStep1Schema = z
     emailConsent: z.literal(true),
     emailMarketingConsent: z.boolean(),
     smsConsent: z.boolean(),
+  })
+  .refine(({ track, state }) => (track === "glp1" ? belugaStates : STATES).includes(state), {
+    path: ["state"],
+    message: "Select a valid state.",
   })
   .refine(
     ({ track, dateOfBirth }) =>

@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { dateOfBirthStatus } from "@/features/assessment/date-of-birth.ts";
-import { STATE_CODES } from "@/features/catalog/legacyrx-data.ts";
+import { belugaStateCodes } from "@/features/catalog/beluga-states.ts";
 import type { BelugaCreationErrorCode } from "./beluga-visit-diagnostics";
+import { matchesBelugaBooking, matchesBelugaForm } from "./beluga-links.server.ts";
+import { syncVisitStates } from "./beluga-booking.server.ts";
 import type { BelugaEnvironment } from "./beluga-webhook.server.ts";
 
 const nonempty = z.string().trim().min(1);
@@ -25,10 +27,12 @@ export const belugaIntakeSchema = z.object({
     .refine((phone) => {
       return /^[\d ().-]+$/.test(phone) && phone.replace(/\D/g, "").length === 10;
     }),
-  state: z.string().refine((state) => Object.hasOwn(STATE_CODES, state)),
+  state: z.string().refine((state) => Object.hasOwn(belugaStateCodes, state)),
   dateOfBirth: z.string().refine((dob) => dateOfBirthStatus(dob) === "adult"),
   pharmacyId: nonempty,
   patientPreference: z.array(belugaPreferenceSchema).min(1),
+  // Server-only offer metadata. Never send this to the hosted intake.
+  syncStates: z.array(z.enum(syncVisitStates)).optional(),
 });
 
 export type BelugaIntake = z.input<typeof belugaIntakeSchema>;
@@ -38,17 +42,13 @@ export const belugaMasterIdSchema = z
   .max(200)
   .regex(/^[A-Za-z0-9_-]+$/);
 
-const formLinkSchema = z
-  .string()
-  .max(8192)
-  .url()
-  .refine((value) => {
-    const link = new URL(value);
-    return value.startsWith("https://") && !link.username && !link.password;
-  });
 const createdSchema = z.object({
   status: z.literal(200),
-  data: z.object({ masterId: belugaMasterIdSchema, formLink: formLinkSchema }),
+  data: z.object({
+    masterId: belugaMasterIdSchema,
+    formLink: z.unknown().optional(),
+    scheduleLink: z.unknown().optional(),
+  }),
 });
 const readbackSchema = z.object({
   status: z.literal(200),
@@ -56,7 +56,35 @@ const readbackSchema = z.object({
   visitStatus: z.enum(["active", "pending", "admin", "resolved", "holding", "canceled"]),
   updateTimestamp: z.string().datetime().optional(),
   resolvedStatus: z.enum(["open", "closed"]).optional(),
+  data: z
+    .object({
+      formObj: z
+        .object({
+          intakeResults: z.unknown(),
+          syncVisitMetaData: z.unknown().optional(),
+        })
+        .optional(),
+    })
+    .optional(),
 });
+const scheduledVisit = z.object({
+  triggerEvent: z.enum(["BOOKING_CREATED", "BOOKING_RESCHEDULED"]),
+  scheduledDate: z.string().datetime({ offset: true }),
+});
+
+const cancelledVisit = z.object({ triggerEvent: z.literal("BOOKING_CANCELLED") });
+
+// S-118: an absent field on a valid form means no booking has been received.
+// Null, malformed metadata and a missing parent are not absence signals.
+function bookingStatus(data: z.infer<typeof readbackSchema>["data"], validIntake: boolean) {
+  const form = data?.formObj;
+  if (!form) return "unverified";
+  const booking = form.syncVisitMetaData;
+  if (booking === undefined) return validIntake ? "not_booked" : "unverified";
+  if (cancelledVisit.safeParse(booking).success) return "cancelled";
+  return scheduledVisit.safeParse(booking).success ? "scheduled" : "unverified";
+}
+const intakeAnswersSchema = z.array(z.object({ question: z.string().min(1), answer: z.string() }));
 const errorSchema = z.object({ status: z.literal(400), error: z.string() });
 const cancellationSchema = z.object({
   status: z.literal(200),
@@ -96,7 +124,7 @@ export function buildBelugaIntake(masterId: string, input: BelugaIntake) {
       dob: `${month}/${day}/${year}`,
       address: "placeholder",
       city: "placeholder",
-      state: STATE_CODES[state],
+      state: belugaStateCodes[state],
       zip: "11111",
       patientPreference,
     },
@@ -108,8 +136,19 @@ export function buildBelugaIntake(masterId: string, input: BelugaIntake) {
 }
 
 type Creation =
-  | { state: "created"; formLink: string }
+  | {
+      state: "created";
+      formLink: string | null;
+      booking: "confirmed" | "invalid" | null;
+    }
+  | { state: "duplicate"; reason: "duplicate_master_id" }
   | { state: "uncertain" | "rejected"; reason: BelugaCreationErrorCode };
+
+export const BELUGA_REQUEST_TIMEOUT_MS = 15_000;
+
+export type BelugaVisitData = NonNullable<
+  Awaited<ReturnType<ReturnType<typeof belugaVisitClient>["read"]>>
+>;
 
 function belugaApiKey(environment: BelugaEnvironment) {
   return process.env[
@@ -137,7 +176,7 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
       },
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(15_000),
+      signal: init?.signal ?? AbortSignal.timeout(BELUGA_REQUEST_TIMEOUT_MS),
     });
   }
 
@@ -181,9 +220,20 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
         const body: unknown = await response.json();
         const success = createdSchema.safeParse(body);
         if (response.ok && success.success && success.data.data.masterId === payload.masterId) {
-          return { state: "created", formLink: success.data.data.formLink };
+          const { masterId, formLink, scheduleLink } = success.data.data;
+          const form = matchesBelugaForm(formLink, environment, masterId) ? formLink : null;
+          const booking = matchesBelugaBooking(scheduleLink, environment, masterId);
+          if (form || booking)
+            return {
+              state: "created",
+              formLink: form,
+              booking: booking ? "confirmed" : scheduleLink == null ? null : "invalid",
+            };
         }
         const failure = errorSchema.safeParse(body);
+        if (failure.success && failure.data.error === "Duplicate masterId") {
+          return { state: "duplicate", reason: "duplicate_master_id" };
+        }
         if (failure.success && preCreationRejections.has(failure.data.error)) {
           return { state: "rejected", reason: "request_rejected" };
         }
@@ -200,17 +250,37 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
       return { state: "uncertain", reason: response?.ok ? "invalid_response" : "http_error" };
     },
 
-    async read(masterId: string) {
+    async read(masterId: string, signal?: AbortSignal) {
       const id = belugaMasterIdSchema.safeParse(masterId);
       if (!id.success) throw new Error("Invalid Beluga visit identifier.");
       try {
-        const response = await request(`/visit/externalFetch/${id.data}`);
+        const response = await request(`/visit/externalFetch/${id.data}`, { signal });
         const body: unknown = await response.json();
         const success = readbackSchema.safeParse(body);
-        if (response.ok && success.success && success.data.masterId === id.data)
-          return success.data;
+        if (response.ok && success.success && success.data.masterId === id.data) {
+          const { data, visitStatus, resolvedStatus } = success.data;
+          const answers = intakeAnswersSchema.safeParse(data?.formObj?.intakeResults);
+          const intake = !answers.success
+            ? "unknown"
+            : answers.data.length === 0
+              ? "unsubmitted"
+              : "submitted";
+          return {
+            intake,
+            booking: bookingStatus(data, answers.success),
+            formStatus:
+              visitStatus === "resolved" || visitStatus === "canceled"
+                ? "closed"
+                : (resolvedStatus ?? "unknown"),
+          } as const;
+        }
         const failure = errorSchema.safeParse(body);
-        if (response.ok && failure.success && failure.data.error === "Visit not found") return null;
+        if (
+          (response.ok || response.status === 400) &&
+          failure.success &&
+          failure.data.error === "Visit not found"
+        )
+          return null;
       } catch {
         // Vendor errors and response bodies can contain sensitive data.
       }
