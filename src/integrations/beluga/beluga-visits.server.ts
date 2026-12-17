@@ -2,13 +2,13 @@ import { supabaseAdmin } from "@/integrations/supabase/client.server.ts";
 import type { Database } from "@/integrations/supabase/types";
 import {
   belugaApiConfigured,
-  belugaMasterIdSchema,
   belugaVisitClient,
   BELUGA_REQUEST_TIMEOUT_MS,
   buildBelugaIntake,
   type BelugaIntake,
   type BelugaVisitData,
 } from "./beluga-api.server.ts";
+import { belugaMasterIdSchema } from "./beluga-visit-schemas.ts";
 import { hostedBelugaFormLink, matchesBelugaForm } from "./beluga-links.server.ts";
 import {
   requiresSyncVisit,

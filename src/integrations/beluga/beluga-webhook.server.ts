@@ -1,15 +1,16 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { supabaseAdmin } from "@/integrations/supabase/client.server.ts";
+import {
+  belugaMasterIdSchema,
+  scheduledBookingDate,
+  scheduledBookingEvent,
+} from "./beluga-visit-schemas.ts";
 
 export const MAX_BELUGA_BODY_BYTES = 256 * 1024;
 const Environment = z.enum(["test", "live"]);
 export type BelugaEnvironment = z.infer<typeof Environment>;
-const MasterId = z
-  .string()
-  .min(1)
-  .max(200)
-  .regex(/^[A-Za-z0-9_-]+$/);
+const visit = z.object({ masterId: belugaMasterIdSchema });
 const prescription = z.object({
   name: z.string(),
   strength: z.string(),
@@ -19,8 +20,7 @@ const prescription = z.object({
   rxId: z.string(),
   pharmacyNotes: z.string(),
 });
-const fulfillmentOrder = z.object({
-  masterId: MasterId,
+const fulfillmentOrder = visit.extend({
   orderId: z.string().refine((value) => value.trim().length > 0),
 });
 const shipmentInfo = z.object({
@@ -36,15 +36,20 @@ const trackingInfo = shipmentInfo.extend({
 // Strip unknown fields, including unagreed event-id/timestamp fields. No identity
 // or ordering guarantee can be inferred from the supplied webhook contract.
 const Payload = z.discriminatedUnion("event", [
-  z.object({ masterId: MasterId, event: z.literal("FORM_SUBMITTED") }),
-  z.object({ masterId: MasterId, event: z.literal("CONSULT_CANCELED") }),
-  z.object({
-    masterId: MasterId,
+  visit.extend({
+    event: z.enum(["FORM_SUBMITTED", "CONSULT_CANCELED", "BOOKING_CANCELLED", "NO_SHOW"]),
+  }),
+  visit.extend({
+    event: scheduledBookingEvent,
+    scheduledDate: scheduledBookingDate,
+    docName: z.string(),
+    location: z.string(),
+  }),
+  visit.extend({
     event: z.literal("CONSULT_CONCLUDED"),
     visitOutcome: z.enum(["prescribed", "referred"]),
   }),
-  z.object({
-    masterId: MasterId,
+  visit.extend({
     event: z.literal("RX_WRITTEN"),
     docName: z.string(),
     medsPrescribed: z.array(prescription),
@@ -72,6 +77,23 @@ function reply(status: number, body: Record<string, string | boolean>, headers?:
 }
 const unavailable = () => reply(503, { error: "Webhook temporarily unavailable" });
 const hash = (value: string) => createHash("sha256").update(value).digest();
+
+// Equal fingerprints signal possible repeats only. Keep each delivery and use
+// Visit data for current booking status, regardless of receipt order.
+function webhookReceipt(data: z.infer<typeof Payload>, secret: string) {
+  if ("scheduledDate" in data) {
+    // A slot is easy to guess. Key its fingerprint and keep all meeting
+    // details out of storage. Secret rotation only resets repeat detection.
+    const { masterId, event, scheduledDate } = data;
+    return {
+      p_payload: { masterId, event },
+      p_fingerprint: createHmac("sha256", secret)
+        .update(JSON.stringify({ masterId, event, scheduledDate }))
+        .digest("hex"),
+    };
+  }
+  return { p_payload: data, p_fingerprint: hash(JSON.stringify(data)).toString("hex") };
+}
 
 function configuration(): { environment: BelugaEnvironment; secret: string } | null {
   if (process.env["BELUGA_WEBHOOK_ENABLED"] !== "true") return null;
@@ -152,14 +174,10 @@ export async function receiveBelugaWebhook(request: Request): Promise<Response> 
     }
     const parsed = Payload.safeParse(json);
     if (!parsed.success) return reply(422, { error: "Invalid webhook payload" });
-    // Zod produces a fixed key order. Equal fingerprints are only possible
-    // repeats, not proof of event identity; each delivery remains a separate row.
-    const fingerprint = hash(JSON.stringify(parsed.data)).toString("hex");
     try {
       const { data, error } = await supabaseAdmin.rpc("receive_beluga_webhook", {
         p_environment: environment,
-        p_payload: parsed.data,
-        p_fingerprint: fingerprint,
+        ...webhookReceipt(parsed.data, configured.secret),
       });
       if (!error && data === "visit_unavailable")
         return reply(503, { error: "Visit not available" });

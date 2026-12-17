@@ -15,7 +15,10 @@ vi.mock("@/features/checkout/stripe-checkout-config.server", () => ({
   stripeWebhookConnection: stripeConnection,
 }));
 import { Route } from "./beluga";
-import { MAX_BELUGA_BODY_BYTES, reserveBelugaVisit } from "@/integrations/beluga/beluga-webhook.server";
+import {
+  MAX_BELUGA_BODY_BYTES,
+  reserveBelugaVisit,
+} from "@/integrations/beluga/beluga-webhook.server";
 import { refundReferredBelugaVisit } from "@/features/checkout/beluga-referred-refund.server";
 
 const handler = (
@@ -26,6 +29,13 @@ const handler = (
 const SECRET = "synthetic_" + "a".repeat(40);
 const WRONG_SECRET = "other_" + "b".repeat(40);
 const base = { masterId: "legacyrx_synthetic", event: "FORM_SUBMITTED" };
+const booking = {
+  masterId: base.masterId,
+  event: "BOOKING_CREATED",
+  scheduledDate: "2026-12-18T14:00:00Z",
+  docName: "Synthetic Provider",
+  location: "https://example.test/private-meeting",
+};
 const shipment = { masterId: base.masterId, orderId: "vendor_order_123" };
 const shipped = {
   ...shipment,
@@ -116,6 +126,55 @@ describe("Beluga receiver", () => {
       p_payload: payload,
       p_fingerprint: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
     });
+  });
+
+  it.each([
+    booking,
+    { ...booking, event: "BOOKING_RESCHEDULED", scheduledDate: "2026-12-18T10:00:00-05:00" },
+    { ...base, event: "BOOKING_CANCELLED" },
+    { ...base, event: "NO_SHOW" },
+  ])("accepts $event as a private visit receipt only", async (payload) => {
+    const { masterId, event } = payload;
+    const body = { ...payload, environment: "live", videoLink: "private", patient: "private" };
+    expect((await send(request(body, { secret: WRONG_SECRET }))).status).toBe(401);
+    expect(rpc).not.toHaveBeenCalled();
+    const response = await send(request(body));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ received: true });
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(rpc).toHaveBeenCalledExactlyOnceWith("receive_beluga_webhook", {
+      p_environment: "test",
+      p_payload: { masterId, event },
+      p_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(from).not.toHaveBeenCalled();
+    expect(stripeConnection).not.toHaveBeenCalled();
+    expect(createRefund).not.toHaveBeenCalled();
+  });
+
+  it("recognizes the same slot across time zones and distinguishes later reschedules", async () => {
+    const rescheduled = { ...booking, event: "BOOKING_RESCHEDULED" };
+    for (const body of [
+      booking,
+      rescheduled,
+      { ...rescheduled, scheduledDate: "2026-12-19T14:00:00Z" },
+      { ...rescheduled, scheduledDate: "2026-12-18T09:00:00-05:00", location: "rotated" },
+    ]) {
+      expect((await send(request(body))).status).toBe(200);
+    }
+    const [created, first, second, lateRepeat] = rpc.mock.calls.map(([, p]) => p.p_fingerprint);
+    expect(new Set([created, first, second]).size).toBe(3);
+    expect(lateRepeat).toBe(first);
+  });
+
+  it("keys the appointment fingerprint without changing the stored receipt on secret rotation", async () => {
+    for (const secret of [SECRET, WRONG_SECRET]) {
+      vi.stubEnv("BELUGA_WEBHOOK_SECRET", secret);
+      expect((await send(request(booking, { secret }))).status).toBe(200);
+    }
+    const [before, after] = rpc.mock.calls.map(([, params]) => params);
+    expect(before.p_payload).toEqual(after.p_payload);
+    expect(before.p_fingerprint).not.toBe(after.p_fingerprint);
   });
 
   it.each(["test", "live"])(
@@ -216,6 +275,14 @@ describe("Beluga receiver", () => {
       {},
       { ...base, masterId: "" },
       { ...base, event: "unknown" },
+      { ...base, event: "BOOKING_CANCELED" },
+      { ...base, event: "NO_SHOW", masterId: "invalid id" },
+      { ...booking, scheduledDate: undefined },
+      { ...booking, scheduledDate: "2026-12-18T14:00:00" },
+      { ...booking, scheduledDate: "2026-12-18T14:00:00+99:99" },
+      { ...booking, scheduledDate: "2026-02-31T14:00:00Z" },
+      { ...booking, event: "BOOKING_RESCHEDULED", docName: null },
+      { ...booking, location: undefined },
       { ...base, event: "CONSULT_CONCLUDED", visitOutcome: "permanent_denial" },
       { ...rx, docName: undefined },
       { ...rx, medsPrescribed: [{ medId: "missing_fields" }] },

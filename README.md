@@ -41,7 +41,9 @@ The server records the requirement before sending the creation request. After a 
 
 Before each calendar handoff, the server checks ownership, payment and the current visit. A confirmed open sync visit can use the same `masterId` to schedule after leaving the calendar or after `BOOKING_CANCELLED`. The December 17 WV staging test verified rescheduling, cancellation and a second booking at the same link. A canceled consultation, a closed visit or a pending refund blocks access. No meeting details or booking URLs are stored.
 
-The checkout checks paid orders once per minute while visible and again on tab return. Pending payments and refunds initially refresh every two seconds. A verified customer opening their account claims unowned orders with the same normalized email. Sandbox orders stay out of that list.
+Apply migration `20261217140000` before deploying the booking webhook changes. The existing Beluga endpoint accepts `BOOKING_CREATED`, `BOOKING_RESCHEDULED`, `BOOKING_CANCELLED` and `NO_SHOW`. The receipt payload contains only `masterId` and `event`. The fingerprint distinguishes scheduled slots. Repeated and late deliveries remain in the receipt history. They never authorize a booking, cancel a visit or trigger a refund.
+
+Checkout reads current booking status from Beluga Visit data (`externalFetch`). It checks paid orders once per minute while visible and again on tab return. Pending payments and refunds initially refresh every two seconds. A verified customer opening their account claims unowned orders with the same normalized email. Sandbox orders stay out of that list.
 
 ## Local checks
 

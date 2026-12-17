@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
-import { belugaApiConfigured, belugaMasterIdSchema, belugaVisitClient } from "@/integrations/beluga/beluga-api.server";
+import { belugaApiConfigured, belugaVisitClient } from "@/integrations/beluga/beluga-api.server";
+import { belugaMasterIdSchema } from "@/integrations/beluga/beluga-visit-schemas";
 import { refundStripeOrder, sandboxCancellationState } from "./stripe-order-refunds.server";
 import type { StripePaymentAccount } from "./stripe-order-checkout.server";
 

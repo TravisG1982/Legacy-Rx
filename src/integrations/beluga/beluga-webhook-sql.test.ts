@@ -7,6 +7,10 @@ let db: PGlite;
 const fingerprint = (payload: object) =>
   createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 const base = (masterId: string, event = "FORM_SUBMITTED") => ({ masterId, event });
+const priorShipment = {
+  ...base("before_booking_migration", "PHARMACY_ORDER_SHIPPED"),
+  orderId: "vendor_order_1",
+};
 async function receive(payload: object, environment = "test", digest = fingerprint(payload)) {
   const r = await db.query<{ result: string }>(
     "select public.receive_beluga_webhook($1,$2::jsonb,$3) result",
@@ -49,18 +53,55 @@ beforeAll(async () => {
       "utf8",
     ),
   );
-});
+  await reserve(priorShipment.masterId);
+  await receive(priorShipment);
+  await db.exec(
+    readFileSync("supabase/migrations/20261217140000_allow_beluga_booking_receipts.sql", "utf8"),
+  );
+}, 30_000);
 afterAll(async () => {
   await db.close();
 });
 
 describe("Beluga receipt SQL (real migration, synthetic data)", () => {
-  it("preserves receipts recorded before the fulfillment migration", async () => {
+  it("preserves clinical and pharmacy receipts across the migrations", async () => {
     const legacy = base("before_fulfillment_migration");
     expect(await rows(legacy.masterId)).toEqual([
       { event: legacy.event, payload: legacy, possible_duplicate: false },
     ]);
     expect(await receive(legacy)).toBe("possible_duplicate");
+    expect(await rows(priorShipment.masterId)).toEqual([
+      { event: priorShipment.event, payload: priorShipment, possible_duplicate: false },
+    ]);
+    expect(await receive(priorShipment)).toBe("possible_duplicate");
+  });
+
+  it.each(["BOOKING_CREATED", "BOOKING_RESCHEDULED", "BOOKING_CANCELLED", "NO_SHOW"])(
+    "restricts %s to the matched visit and the minimal receipt, even through direct RPC",
+    async (event) => {
+      const payload = base("visit_" + event, event);
+      expect(await receive(payload)).toBe("visit_unavailable");
+      await reserve(payload.masterId);
+      expect(await receive(payload, "live")).toBe("visit_unavailable");
+      await expect(receive({ ...payload, location: "private" })).rejects.toThrow(
+        /booking_payload_check/,
+      );
+      expect(await receive(payload)).toBe("stored");
+      expect(await receive(payload)).toBe("possible_duplicate");
+      const saved = await rows(payload.masterId);
+      expect(saved).toHaveLength(2);
+      expect(saved).toContainEqual({ event, possible_duplicate: false, payload });
+      expect(saved).toContainEqual({ event, possible_duplicate: true, payload });
+    },
+  );
+
+  it("still rejects unknown events and package events without a vendor order ID", async () => {
+    await reserve("guarded");
+    await expect(
+      receive({ ...base("guarded", "BOOKING_UNKNOWN"), orderId: "vendor_order_1" }),
+    ).rejects.toThrow(/event_check/);
+    await expect(receive(base("guarded", "PACKAGE_IN_TRANSIT"))).rejects.toThrow(/vendor_order_id/);
+    expect(await rows("guarded")).toEqual([]);
   });
 
   it("stores a vendor order ID separately from the linked local order and retains repeat deliveries", async () => {
