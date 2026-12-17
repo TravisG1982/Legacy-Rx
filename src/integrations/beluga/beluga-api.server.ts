@@ -81,7 +81,7 @@ function bookingStatus(data: z.infer<typeof readbackSchema>["data"], validIntake
   if (!form) return "unverified";
   const booking = form.syncVisitMetaData;
   if (booking === undefined) return validIntake ? "not_booked" : "unverified";
-  if (cancelledVisit.safeParse(booking).success) return "cancelled";
+  if (cancelledVisit.safeParse(booking).success) return validIntake ? "cancelled" : "unverified";
   return scheduledVisit.safeParse(booking).success ? "scheduled" : "unverified";
 }
 const intakeAnswersSchema = z.array(z.object({ question: z.string().min(1), answer: z.string() }));

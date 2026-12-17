@@ -1,7 +1,9 @@
 import { Link, getRouteApi } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { FunnelLoading, FunnelShell } from "@/components/layout/FunnelShell";
+import { useSessionUserId } from "@/features/auth/use-session-user-id";
+import { useCheckoutRedirect } from "./use-checkout-redirect";
 import { useCheckoutStatus } from "./use-checkout-status";
 import { openCheckoutIntake, resumeCheckout } from "./checkout.functions";
 import { ConsultationBooking } from "./ConsultationBooking";
@@ -11,8 +13,6 @@ import { orderMoney } from "@/features/orders/order-progress";
 const route = getRouteApi("/checkout/result");
 
 export type CheckoutSearch = { o?: string; t?: string; order?: string; cancelled?: boolean };
-
-const paymentStatusTitle = "Payment status";
 
 const MESSAGES: Record<string, string> = {
   pending_payment: "Waiting for the payment result…",
@@ -26,44 +26,57 @@ const MESSAGES: Record<string, string> = {
 
 export function CheckoutResultRoute() {
   const search = route.useSearch();
-  return <CheckoutResult key={search.order ?? [search.o, search.t].join(":")} {...search} />;
+  const userId = useSessionUserId();
+  if (userId === undefined) return <CheckoutResultPending />;
+  // Drop the previous viewer's order and pending reads on sign-out or account switch.
+  const key = JSON.stringify([userId, search.order, search.o, search.t]);
+  return <CheckoutResult key={key} {...search} guest={userId === null} />;
 }
 
-function PaymentStatusLoading() {
-  return <FunnelLoading label="Checking payment status" />;
-}
-
-export function CheckoutResultPending() {
+function PaymentStatusShell({ children }: { children: ReactNode }) {
   return (
-    <FunnelShell pct={100} wide title={paymentStatusTitle}>
-      <PaymentStatusLoading />
+    <FunnelShell pct={100} wide title="Payment status">
+      <div className="checkout-status">{children}</div>
     </FunnelShell>
   );
 }
 
-function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
+export function CheckoutResultPending() {
+  return (
+    <PaymentStatusShell>
+      <FunnelLoading label="Checking payment status" />
+    </PaymentStatusShell>
+  );
+}
+
+function CheckoutResult({ o, t, order, cancelled, guest }: CheckoutSearch & { guest: boolean }) {
   const { state, setState, refresh, pause, updateBooking, unavailable } = useCheckoutStatus({
     order,
     o,
     t,
   });
+  const redirect = useCheckoutRedirect();
   const resume = useServerFn(resumeCheckout);
   const intake = useServerFn(openCheckoutIntake);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [recoveryMed, setRecoveryMed] = useState<CheckoutMed | null>(null);
 
+  function setPending(value: boolean) {
+    pause(value);
+    setBusy(value);
+  }
+
   async function act(action: "resume" | "intake") {
     if (!order || busy) return;
     const data = { orderId: order };
-    pause(true);
-    setBusy(true);
+    setPending(true);
     setActionError(null);
     let recheck = action === "resume";
     try {
       if (action === "resume") {
         const { url } = await resume({ data });
-        window.location.assign(url);
+        redirect(url);
         return;
       }
       const visit = await intake({ data });
@@ -71,7 +84,7 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
         // The hosted form has no redirect back. Check the second step before leaving.
         recheck = true;
       } else if (visit.state === "ready" || visit.state === "sync") {
-        window.location.assign(visit.url);
+        redirect(visit.url);
       } else if (visit.state === "cancellation_requested") {
         setState(
           (current) =>
@@ -105,21 +118,22 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
     }
   }
 
+  if (!state && !unavailable) return <CheckoutResultPending />;
   const refundedAmountCents = state?.refundedAmountCents ?? 0;
   return (
-    <FunnelShell pct={100} wide title={paymentStatusTitle}>
-      {unavailable ? (
+    <PaymentStatusShell>
+      {!state ? (
         <p className="qsub" role="alert">
           This order is not available.{" "}
-          {order && (
+          {order && guest && (
             <a href={`/auth?next=${encodeURIComponent(`/checkout/result?order=${order}`)}`}>
               Sign in
             </a>
           )}
         </p>
-      ) : state ? (
+      ) : (
         <>
-          <p className="qsub">Order {state.orderNumber}</p>
+          <p className="qsub wrap-anywhere">Order {state.orderNumber}</p>
           <p className="qsub" role="status">
             {cancelled && state.status === "pending_payment"
               ? "You left Stripe Checkout."
@@ -138,7 +152,6 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
               Stripe reported that a refund attempt failed.
             </p>
           )}
-          {order && state.intakeSubmitted && <p className="qsub">Medical form submitted.</p>}
           {order && state.intakeNeedsReview && (
             <p className="qsub" role="status">
               We couldn’t open your medical form. Please contact support with your order number.
@@ -164,40 +177,52 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
               Resume checkout
             </button>
           )}
-          {order && state.bookingStatus === "available" && state.canContinueIntake && (
-            <p className="qsub" role="status">
-              Complete your medical form and schedule your consultation. Return here to finish
-              either step.
-            </p>
-          )}
-          {order &&
-            state.canContinueIntake &&
-            (recoveryMed ? (
-              <Link to="/qualify" search={{ med: recoveryMed, order }} className="btn btn-primary">
-                Confirm assessment details
-              </Link>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={() => void act("intake")}
-              >
-                {state.bookingStatus ? "Open medical form" : "Continue to medical form"}
-              </button>
-            ))}
-          {order && state.bookingStatus && (
-            <ConsultationBooking
-              orderId={order}
-              disabled={busy}
-              bookingStatus={state.bookingStatus}
-              onStatus={updateBooking}
-            />
+          {order && (state.canContinueIntake || state.intakeSubmitted || state.bookingStatus) && (
+            <div className="checkout-steps">
+              {state.bookingStatus === "available" && (
+                <p className="checkout-guidance" role="status">
+                  {state.intakeSubmitted
+                    ? "Choose a time for your consultation."
+                    : "Complete both steps. You can return here to finish either one."}
+                </p>
+              )}
+              {state.intakeSubmitted && (
+                <p className="checkout-submitted" role="status">
+                  Medical form submitted.
+                </p>
+              )}
+              {state.canContinueIntake &&
+                (recoveryMed ? (
+                  <Link
+                    to="/qualify"
+                    search={{ med: recoveryMed, order }}
+                    className="btn btn-primary"
+                  >
+                    Confirm assessment details
+                  </Link>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy}
+                    onClick={() => void act("intake")}
+                  >
+                    {state.bookingStatus ? "Open medical form" : "Continue to medical form"}
+                  </button>
+                ))}
+              {state.bookingStatus && (
+                <ConsultationBooking
+                  orderId={order}
+                  disabled={busy}
+                  bookingStatus={state.bookingStatus}
+                  onStatus={updateBooking}
+                  onPendingChange={setPending}
+                />
+              )}
+            </div>
           )}
         </>
-      ) : (
-        <PaymentStatusLoading />
       )}
-    </FunnelShell>
+    </PaymentStatusShell>
   );
 }

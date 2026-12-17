@@ -279,6 +279,37 @@ it("quotes only the activated TPH Favorite and rechecks server-side coverage aft
   expect(mocks.fetch).not.toHaveBeenCalled();
 });
 
+it("separates shipping coverage, confirmed sync states and unknown scheduling rules per offer", async () => {
+  const { belugaCheckoutOffer } = await import("./beluga-checkout.server");
+  const { bookingRequirement } = await import("@/integrations/beluga/beluga-booking.server");
+  useMockLiveCheckout();
+  const ids = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+  const states = ["KS", "FL"];
+  const offers = [
+    { priceId: "wegovy-injection-0.5", states, syncStates: ["KS", "WV"] },
+    { priceId: "zepbound-injection-5", states, syncStates: [] },
+    { priceId: "foundayo-tablet-0.8", states },
+  ];
+  vi.stubEnv(
+    "BELUGA_CHECKOUT_CATALOG",
+    JSON.stringify({
+      mode: "live",
+      monthlyOffers: Object.fromEntries(offers.map((offer, i) => [ids[i], offer])),
+    }),
+  );
+  const selections = ids.map((id) => belugaCheckoutOffer("live", "branded", "1", id));
+  expect(selections.map((selection) => selection?.syncStates)).toEqual([["KS"], [], undefined]);
+  expect(selections.map((selection) => bookingRequirement("KS", selection?.syncStates))).toEqual([
+    "required",
+    null,
+    "check",
+  ]);
+  for (const selection of selections) {
+    expect(selection?.states).toEqual(["FL", "KS"]);
+    expect(bookingRequirement("FL", selection?.syncStates)).toBeNull();
+  }
+});
+
 it("uses the approved sync coverage from the paid offer even after the catalog changes", async () => {
   const { belugaCheckoutOffer, brandedProviderOffer, checkoutOfferKey } =
     await import("./beluga-checkout.server");
@@ -558,7 +589,7 @@ it("rechecks the same appointment on every click without consuming the invitatio
     { state: "ready", url: bookingURL },
     { state: "ready", url: bookingURL },
     { state: "scheduled" },
-    { state: "cancelled" },
+    { state: "ready", url: bookingURL },
   ]) {
     expect((await book()).result).toEqual(expected);
   }
@@ -567,6 +598,33 @@ it("rechecks the same appointment on every click without consuming the invitatio
     expect(url).toBe("https://api-staging.belugahealth.com/visit/externalFetch/" + masterId);
     expect(init.method ?? "GET").toBe("GET");
   }
+});
+
+it("reopens only the same open visit after a canceled appointment and checks again on every click", async () => {
+  const cancellation = { triggerEvent: "BOOKING_CANCELLED" };
+  mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.getProgress.mockResolvedValue({ ...paidProgress, intake_submitted: true });
+  mocks.reconcile.mockResolvedValue({ intake: "submitted", booking: "cancelled" });
+  expect((await read()).result).toMatchObject({
+    bookingStatus: "cancelled",
+    canContinueIntake: false,
+  });
+  mocks.fetch
+    .mockResolvedValueOnce(visitData(cancellation))
+    .mockResolvedValueOnce(
+      visitData({ triggerEvent: "BOOKING_CREATED", scheduledDate: "2026-12-19T14:00:00.000Z" }),
+    )
+    .mockResolvedValueOnce(visitData(cancellation, "closed"))
+    .mockImplementationOnce(async () => {
+      mocks.getProgress.mockResolvedValue({ ...paidProgress, cancellation_requested: true });
+      return visitData(cancellation);
+    });
+  expect((await book()).result).toEqual({ state: "ready", url: bookingURL });
+  expect((await book()).result).toEqual({ state: "scheduled" });
+  expect((await book()).result).toBeNull();
+  expect((await book()).result).toBeNull();
+  expect(mocks.visit).not.toHaveBeenCalled();
+  expect(mocks.begin).not.toHaveBeenCalled();
 });
 
 it("can recover a confirmed sync calendar after intake without an original URL", async () => {
@@ -607,6 +665,7 @@ it.each([
   { formObj: { intakeResults: [{}] } },
   { formObj: { intakeResults: [], syncVisitMetaData: null } },
   { formObj: { intakeResults: [], syncVisitMetaData: {} } },
+  { formObj: { intakeResults: null, syncVisitMetaData: { triggerEvent: "BOOKING_CANCELLED" } } },
 ])("withholds the link for incomplete or malformed readback %o", async (data) => {
   mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
   mocks.fetch.mockResolvedValueOnce(
@@ -630,6 +689,18 @@ it("never grants access on the state hint alone or a mismatched readback", async
   );
   expect((await book()).result).toBeNull();
   expect((await book()).result).toBeNull();
+});
+
+it("recovers a lost calendar from an actual canceled booking, never from a state hint alone", async () => {
+  mocks.bookingRows.mockResolvedValue({
+    data: [{ ...syncVisit, booking_requirement: "check" }],
+    error: null,
+  });
+  mocks.fetch
+    .mockResolvedValueOnce(visitData())
+    .mockResolvedValueOnce(visitData({ triggerEvent: "BOOKING_CANCELLED" }));
+  expect((await book()).result).toBeNull();
+  expect((await book()).result).toEqual({ state: "ready", url: bookingURL });
 });
 
 it("rejects unowned or unpaid bookings before reading visit data", async () => {

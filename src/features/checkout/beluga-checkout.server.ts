@@ -100,13 +100,21 @@ export function belugaCheckoutOffer(
 
   const verified = tphMonthlyOffer(entry.priceId, entry.states);
   if (!verified) return null;
-  const favorite = { ...verified, offerId, syncStates: entry.syncStates };
+  // Sync coverage is specific to a single offer. A launch restriction can
+  // narrow its states without changing which other offers require booking.
+  const syncStates = entry.syncStates?.filter((code) => verified.states.includes(code));
+  const favorite = { ...verified, offerId, syncStates };
   if (!("patientPreference" in entry)) {
     // Only the live catalog can resolve a short reference to a production Favorite.
     return mode === "live" && med === "branded" ? favorite : null;
   }
   if (entry.patientPreference.length !== 1) return null;
-  const offer = brandedProviderOffer.parse({ ...entry, offerId, states: verified.states });
+  const offer = brandedProviderOffer.parse({
+    ...entry,
+    offerId,
+    states: verified.states,
+    syncStates,
+  });
   if (mode === "test") {
     if (usesTphMedicine(offer.patientPreference)) return null;
   } else {

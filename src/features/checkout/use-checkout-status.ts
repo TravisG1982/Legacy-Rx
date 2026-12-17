@@ -27,7 +27,9 @@ export function checkoutRefreshInterval(
   // Stripe can redirect before its webhook arrives. Check quickly at first,
   // then use the normal visible-tab interval while there is outstanding work.
   if (pending(state)) return attempts < FAST_POLL_LIMIT ? 2000 : ORDER_REFRESH_INTERVAL_MS;
-  if (state.status === "paid" && (state.canContinueIntake || state.bookingStatus))
+  // Submitted forms can still be followed by a cancellation or a refund.
+  // Historical test receipts have no checkout mode or further order updates.
+  if (state.status === "paid" && (state.mode || state.canContinueIntake || state.bookingStatus))
     return ORDER_REFRESH_INTERVAL_MS;
   return null;
 }
@@ -105,9 +107,7 @@ export function useCheckoutStatus({
   function updateBooking(bookingStatus: BookingStatus) {
     // Discard a stale background read without pinning the action result over future polls.
     request.current = null;
-    setState((current) =>
-      current?.bookingStatus === "available" ? { ...current, bookingStatus } : current,
-    );
+    setState((current) => (current?.bookingStatus ? { ...current, bookingStatus } : current));
   }
 
   return { state, setState, refresh, pause, updateBooking, unavailable: error && !state };

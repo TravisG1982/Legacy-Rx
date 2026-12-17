@@ -35,10 +35,16 @@ it("keeps checking an active intake or appointment after payment and form submis
   }
 });
 
-it("stops after a completed regular form, a cancellation, or a refund", () => {
+it("refreshes paid orders after a regular submission or a cancellation until refunded", () => {
+  const order = { ...paid, mode: "test" as const, intakeSubmitted: true };
+  expect(checkoutRefreshInterval(order, 0)).toBe(60_000);
+  expect(checkoutRefreshInterval({ ...order, cancellationRequested: true }, 0)).toBe(60_000);
+  expect(checkoutRefreshInterval({ ...order, status: "refunded" }, 0)).toBeNull();
+});
+
+it("leaves historical receipts and unavailable orders idle", () => {
   expect(checkoutRefreshInterval(null, 0)).toBeNull();
-  expect(checkoutRefreshInterval({ ...paid, intakeSubmitted: true }, 0)).toBeNull();
-  expect(checkoutRefreshInterval({ ...paid, cancellationRequested: true }, 0)).toBeNull();
+  expect(checkoutRefreshInterval(paid, 0)).toBeNull();
   expect(checkoutRefreshInterval({ ...paid, status: "refunded" }, 0)).toBeNull();
 });
 

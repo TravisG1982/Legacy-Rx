@@ -1,30 +1,32 @@
 import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
 import { openCheckoutBooking } from "./checkout.functions";
+import { useCheckoutRedirect } from "./use-checkout-redirect";
 import { useCheckoutStatus, type BookingStatus } from "./use-checkout-status";
 
 export function AccountConsultationBooking({ orderId }: { orderId: string }) {
-  const { state, unavailable, updateBooking } = useCheckoutStatus({
+  const { state, unavailable, updateBooking, pause } = useCheckoutStatus({
     order: orderId,
     retryInitialRead: true,
   });
   if (!state?.bookingStatus && !unavailable) return null;
   return (
-    <ConsultationBooking
-      orderId={orderId}
-      compact
-      bookingStatus={state?.bookingStatus ?? "unverified"}
-      onStatus={updateBooking}
-    />
+    <div className="mt-2">
+      <ConsultationBooking
+        orderId={orderId}
+        compact
+        bookingStatus={state?.bookingStatus ?? "unverified"}
+        onStatus={updateBooking}
+        onPendingChange={pause}
+      />
+    </div>
   );
 }
 
 const messages = {
-  scheduled: "Your consultation is scheduled. Check your confirmation email for details.",
-  cancelled: "Your appointment was canceled. Please contact support to arrange another time.",
-  missing_link:
-    "We couldn’t confirm your consultation link. Please contact support with your order number.",
-  unverified: "We can’t verify your appointment right now. Please check again shortly.",
+  scheduled: "Your consultation is scheduled. Check your email for details.",
+  missing_link: "We couldn’t confirm your booking link. Please contact support.",
+  unverified: "We can’t verify your appointment. Please check again shortly.",
 };
 
 export function ConsultationBooking({
@@ -33,47 +35,64 @@ export function ConsultationBooking({
   disabled = false,
   bookingStatus,
   onStatus,
+  onPendingChange,
 }: {
   orderId: string;
   compact?: boolean;
   disabled?: boolean;
   bookingStatus: BookingStatus;
   onStatus: (status: BookingStatus) => void;
+  onPendingChange: (pending: boolean) => void;
 }) {
   const open = useServerFn(openCheckoutBooking);
+  const redirect = useCheckoutRedirect();
   const [checking, setChecking] = useState(false);
 
   async function schedule() {
+    if (checking || disabled) return;
+    onPendingChange(true);
     setChecking(true);
     try {
       const result = await open({ data: { orderId } });
-      if (result?.state === "ready") window.location.assign(result.url);
+      if (result?.state === "ready") redirect(result.url);
       else onStatus(result?.state ?? "unverified");
     } catch {
       onStatus("unverified");
     } finally {
+      onPendingChange(false);
       setChecking(false);
     }
   }
 
-  if (bookingStatus !== "available") {
+  const messageClass = compact ? "m-0 text-sm" : "checkout-guidance";
+  if (bookingStatus !== "available" && bookingStatus !== "cancelled") {
     return (
-      <p role="status" className="mt-2 text-sm">
+      <p role="status" className={messageClass}>
         {messages[bookingStatus]}
       </p>
     );
   }
 
   return (
-    <div className="mt-2">
+    <>
+      {bookingStatus === "cancelled" && (
+        <p role="status" className={messageClass}>
+          Your appointment was canceled.
+        </p>
+      )}
       <button
         type="button"
         className={compact ? "text-sm underline" : "btn btn-ghost"}
         disabled={disabled || checking}
+        aria-busy={checking}
         onClick={() => void schedule()}
       >
-        {checking ? "Checking appointment…" : "Schedule consultation"}
+        {checking
+          ? "Checking…"
+          : bookingStatus === "cancelled"
+            ? "Schedule again"
+            : "Schedule consultation"}
       </button>
-    </div>
+    </>
   );
 }
