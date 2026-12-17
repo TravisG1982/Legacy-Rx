@@ -5,6 +5,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { tphMonthlyOffer } from "@/features/catalog/tph-monthly.server";
 import { belugaStateCodes } from "@/features/catalog/beluga-states";
 import { buildBelugaIntake } from "@/integrations/beluga/beluga-api.server";
+import { requiresSyncVisit } from "@/integrations/beluga/beluga-booking.server";
 
 let db: PGlite;
 let preMigrationOrder: string;
@@ -1314,7 +1315,7 @@ it("maps every seeded monthly price to a distinct TPH Favorite and reserves the 
     for (const price of rows) {
       const offer = tphMonthlyOffer(price.id)!;
       expect([...offer.states].sort()).toEqual(states);
-      const { formObj, pharmacyId } = buildBelugaIntake("fixture", {
+      const input = {
         ...offer,
         firstName: "Sample",
         lastName: "Person",
@@ -1322,7 +1323,16 @@ it("maps every seeded monthly price to a distinct TPH Favorite and reserves the 
         state: "District of Columbia",
         email: "qa@example.test",
         dateOfBirth: "1990-01-01",
+      };
+      const { formObj, pharmacyId } = buildBelugaIntake("fixture", input);
+      const syncStates = Object.keys(belugaStateCodes).flatMap((state) => {
+        const visit = buildBelugaIntake("fixture", { ...input, state });
+        const code = visit.formObj.state;
+        return requiresSyncVisit(code, { stage: "initial", visitType: visit.visitType })
+          ? [code]
+          : [];
       });
+      expect(syncStates.sort()).toEqual(["KS", "LA", "MS", "NM", "WV"]);
       expect(pharmacyId).toBe("271328");
       expect(formObj.state).toBe("DC");
       expect(formObj).not.toHaveProperty("states");

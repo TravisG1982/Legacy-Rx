@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { completedBelugaContact } from "@/features/assessment/assessment.server";
 import { belugaApiConfigured, belugaIntakeSchema } from "@/integrations/beluga/beluga-api.server";
+import { initialWeightLossSyncStates } from "@/integrations/beluga/beluga-booking.server";
 import {
   belugaWebhookEnvironment,
   type BelugaEnvironment,
@@ -25,9 +26,13 @@ export const providerOffer = belugaIntakeSchema
   .pick({
     pharmacyId: true,
     patientPreference: true,
-    syncStates: true,
   })
-  .extend({ states });
+  .extend({
+    // Legacy quote hashes and reserved orders include this field. The intake
+    // schema strips it before applying the state and visit-type rule.
+    syncStates: z.array(z.enum(initialWeightLossSyncStates)).optional(),
+    states,
+  });
 export type ProviderOffer = z.infer<typeof providerOffer>;
 export const brandedProviderOffer = providerOffer.extend({
   priceId: brandedPriceId,
@@ -100,21 +105,14 @@ export function belugaCheckoutOffer(
 
   const verified = tphMonthlyOffer(entry.priceId, entry.states);
   if (!verified) return null;
-  // Sync coverage is specific to a single offer. A launch restriction can
-  // narrow its states without changing which other offers require booking.
-  const syncStates = entry.syncStates?.filter((code) => verified.states.includes(code));
-  const favorite = { ...verified, offerId, syncStates };
+  // Preserve the existing snapshot format for in-flight checkouts.
+  const favorite = { ...verified, offerId, syncStates: entry.syncStates };
   if (!("patientPreference" in entry)) {
     // Only the live catalog can resolve a short reference to a production Favorite.
     return mode === "live" && med === "branded" ? favorite : null;
   }
   if (entry.patientPreference.length !== 1) return null;
-  const offer = brandedProviderOffer.parse({
-    ...entry,
-    offerId,
-    states: verified.states,
-    syncStates,
-  });
+  const offer = brandedProviderOffer.parse({ ...entry, offerId, states: verified.states });
   if (mode === "test") {
     if (usesTphMedicine(offer.patientPreference)) return null;
   } else {

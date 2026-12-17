@@ -279,9 +279,9 @@ it("quotes only the activated TPH Favorite and rechecks server-side coverage aft
   expect(mocks.fetch).not.toHaveBeenCalled();
 });
 
-it("separates shipping coverage, confirmed sync states and unknown scheduling rules per offer", async () => {
-  const { belugaCheckoutOffer } = await import("./beluga-checkout.server");
-  const { bookingRequirement } = await import("@/integrations/beluga/beluga-booking.server");
+it("keeps checkout coverage and old quote metadata separate from booking eligibility", async () => {
+  const { belugaCheckoutOffer, belugaCheckoutIntake, OfferUnavailableInState } =
+    await import("./beluga-checkout.server");
   useMockLiveCheckout();
   const ids = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
   const states = ["KS", "FL"];
@@ -297,22 +297,27 @@ it("separates shipping coverage, confirmed sync states and unknown scheduling ru
       monthlyOffers: Object.fromEntries(offers.map((offer, i) => [ids[i], offer])),
     }),
   );
-  const selections = ids.map((id) => belugaCheckoutOffer("live", "branded", "1", id));
-  expect(selections.map((selection) => selection?.syncStates)).toEqual([["KS"], [], undefined]);
-  expect(selections.map((selection) => bookingRequirement("KS", selection?.syncStates))).toEqual([
-    "required",
-    null,
-    "check",
+  const selections = ids.map((id) => belugaCheckoutOffer("live", "branded", "1", id)!);
+  expect(selections.map((selection) => selection.syncStates)).toEqual([
+    ["KS", "WV"],
+    [],
+    undefined,
   ]);
   for (const selection of selections) {
-    expect(selection?.states).toEqual(["FL", "KS"]);
-    expect(bookingRequirement("FL", selection?.syncStates)).toBeNull();
+    expect(selection.states).toEqual(["FL", "KS"]);
+    const load = () => belugaCheckoutIntake("live", "branded", "1", email, selection);
+    mocks.contact.mockResolvedValueOnce({ ...assessmentContact, state: "Kansas" });
+    expect(await load()).not.toHaveProperty("syncStates");
+    mocks.contact.mockResolvedValueOnce({ ...assessmentContact, state: "West Virginia" });
+    await expect(load()).rejects.toThrow(OfferUnavailableInState);
   }
 });
 
-it("uses the approved sync coverage from the paid offer even after the catalog changes", async () => {
+it("keeps a paid snapshot readable without letting its obsolete empty list disable booking", async () => {
   const { belugaCheckoutOffer, brandedProviderOffer, checkoutOfferKey } =
     await import("./beluga-checkout.server");
+  const { buildBelugaIntake } = await import("@/integrations/beluga/beluga-api.server");
+  const { requiresSyncVisit } = await import("@/integrations/beluga/beluga-booking.server");
   const offerId = "809444ac-5671-47dc-9df6-a14ce63eae4d";
   const priceId = "foundayo-tablet-0.8";
   useMockLiveCheckout();
@@ -324,9 +329,9 @@ it("uses the approved sync coverage from the paid offer even after the catalog c
     return belugaCheckoutOffer("live", "branded", "1", offerId);
   }
   expect(configure(["CA"])).toBeNull();
-  const selected = brandedProviderOffer.parse(configure(["KS"]));
-  expect(selected.syncStates).toEqual(["KS"]);
-  const changed = brandedProviderOffer.parse(configure([]));
+  const selected = brandedProviderOffer.parse(configure([]));
+  expect(selected.syncStates).toEqual([]);
+  const changed = brandedProviderOffer.parse(configure(["WV"]));
   expect(checkoutOfferKey(selected)).not.toBe(checkoutOfferKey(changed));
   mocks.contact.mockResolvedValue({ ...assessmentContact, state: "Kansas" });
   mocks.getPayment.mockResolvedValue({
@@ -336,8 +341,9 @@ it("uses the approved sync coverage from the paid offer even after the catalog c
     checkout_offer: selected,
   });
   mocks.visit.mockImplementation(async (_order, _mode, loadContact) => {
-    const data = await loadContact();
-    return { status: "created", hasBookingStep: data.syncStates?.includes("KS"), formLink };
+    const { formObj, visitType } = buildBelugaIntake(masterId, await loadContact());
+    const hasBookingStep = requiresSyncVisit(formObj.state, { stage: "initial", visitType });
+    return { status: "created", hasBookingStep, formLink };
   });
   expect((await intake()).result).toEqual({ state: "sync", url: formLink });
 });
@@ -670,6 +676,60 @@ it.each([
   mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
   mocks.fetch.mockResolvedValueOnce(
     Response.json({ status: 200, masterId, visitStatus: "holding", resolvedStatus: "open", data }),
+  );
+  expect((await book()).result).toBeNull();
+});
+
+it.each([
+  ["WV", "weightloss", true],
+  ["KS", "weightloss", true],
+  ["NM", "weightloss", true],
+  ["MS", "weightloss", true],
+  ["LA", "weightloss", true],
+  ["FL", "weightloss", false],
+  ["KS", "weightlossfollowup", false],
+  ["LA", "weightlossfollowup", false],
+  ["WV", "unknown", false],
+  ["NM", undefined, false],
+  [undefined, "weightloss", false],
+  ["XX", "weightloss", false],
+] as const)(
+  "rechecks a legacy hint against visit state %s and type %s",
+  async (state, visitType, available) => {
+    mocks.bookingRows.mockResolvedValue({
+      data: [{ ...syncVisit, booking_requirement: "check" }],
+      error: null,
+    });
+    mocks.fetch.mockResolvedValueOnce(
+      Response.json({
+        status: 200,
+        masterId,
+        visitStatus: "holding",
+        resolvedStatus: "open",
+        data: { visitType, formObj: { state, intakeResults: [] } },
+      }),
+    );
+    expect((await book()).result).toEqual(available ? { state: "ready", url: bookingURL } : null);
+  },
+);
+
+it("withholds the calendar for a follow-up even if an old visit was marked required", async () => {
+  mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.fetch.mockResolvedValueOnce(
+    Response.json({
+      status: 200,
+      masterId,
+      visitStatus: "holding",
+      resolvedStatus: "open",
+      data: {
+        visitType: "weightlossfollowup",
+        formObj: {
+          state: "WV",
+          intakeResults: [],
+          syncVisitMetaData: { triggerEvent: "BOOKING_CANCELLED" },
+        },
+      },
+    }),
   );
   expect((await book()).result).toBeNull();
 });
