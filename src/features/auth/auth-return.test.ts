@@ -61,6 +61,7 @@ describe("Supabase Auth return route", () => {
   it.each([
     "/checkout/sema",
     "/checkout/sema?offer=8b0d8fd1-872b-42bf-ae98-c63557693243",
+    "/checkout/branded?offer=8b0d8fd1-872b-42bf-ae98-c63557693243",
     "/checkout/result?order=08c023a5-852b-4f22-b42e-fa5f19f081ec",
   ])("returns to the same checkout after authentication at %s", (route) => {
     const tab = storage();

@@ -2,13 +2,8 @@ import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
 import { QualifyPage } from "@/features/assessment/QualifyPage";
 import type { FunnelStep } from "@/features/assessment/funnel-store";
-import {
-  MED_INFO,
-  PROGRAM_TRACKS,
-  isMedKey,
-  type MedKey,
-  type ProgramTrack,
-} from "@/features/catalog/legacyrx-data";
+import { PROGRAM_TRACKS, type ProgramTrack } from "@/features/catalog/legacyrx-data";
+import { checkoutTrack, isCheckoutMed, type CheckoutMed } from "@/features/catalog/checkout-med";
 import { checkoutOfferId } from "@/features/checkout/checkout-offer";
 
 export const Route = createFileRoute("/qualify")({
@@ -18,22 +13,25 @@ export const Route = createFileRoute("/qualify")({
     const out: {
       step?: FunnelStep;
       track?: ProgramTrack;
-      med?: MedKey;
+      med?: CheckoutMed;
       order?: string;
       offer?: string;
     } = {};
     if ((PROGRAM_TRACKS as readonly unknown[]).includes(search.track))
       out.track = search.track as ProgramTrack;
-    if (isMedKey(search.med)) out.med = search.med;
+    if (isCheckoutMed(search.med)) out.med = search.med;
     if (requestedStep === 2 || requestedStep === 3) out.step = requestedStep as FunnelStep;
     const order = z.string().uuid().safeParse(search.order);
     if (order.success) out.order = order.data;
     if (search.offer !== undefined) {
-      if (!out.med || MED_INFO[out.med].track !== "glp1" || out.order) {
+      if (!out.med || checkoutTrack(out.med) !== "glp1" || out.order) {
         throw new Error("Invalid checkout offer for this assessment.");
       }
       out.offer = checkoutOfferId.parse(search.offer);
       delete out.track;
+    }
+    if (out.med === "branded" && !out.offer && !out.order) {
+      throw new Error("Select a monthly offer before starting the assessment.");
     }
     return out;
   },

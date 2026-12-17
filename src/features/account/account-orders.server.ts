@@ -1,4 +1,8 @@
 import { orderProgressColumns } from "@/features/orders/order-progress";
+import {
+  consultationOpen,
+  loadBookingVisits,
+} from "@/features/checkout/consultation-booking.server";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { sameVerifiedEmail, verifiedAccountEmail } from "./account-access.server";
 
@@ -19,28 +23,22 @@ export async function loadAccountOrders(userId: string) {
     .limit(50);
 
   if (error) throw new Error("Could not load your orders.");
-  const orders = (data ?? [])
-    .filter((order) => sameVerifiedEmail(order.email, email))
-    .map(({ id, environment, full_refund_requested, ...order }) => ({
-      ...order,
-      receiptOrderId:
-        environment === "stripe_live" &&
-        (order.payment_status === "paid" || order.payment_status === "refunded")
-          ? id
-          : null,
-      intakeOrderId:
-        environment === "stripe_live" &&
-        order.status === "paid" &&
-        order.payment_status === "paid" &&
-        !full_refund_requested &&
-        order.refund_status !== "pending" &&
-        !order.cancellation_requested &&
-        !order.intake_submitted &&
-        !order.consultation_completed &&
-        !order.prescription_written
-          ? id
-          : null,
-    }));
+  const owned = (data ?? []).filter((order) => sameVerifiedEmail(order.email, email));
+  const active = owned.filter(
+    (order) => order.environment === "stripe_live" && consultationOpen(order),
+  );
+  const activeIds = new Set(active.map((order) => order.id));
+  const bookings = await loadBookingVisits([...activeIds], "live");
+  const orders = owned.map(({ id, environment, full_refund_requested, ...order }) => ({
+    ...order,
+    receiptOrderId:
+      environment === "stripe_live" &&
+      (order.payment_status === "paid" || order.payment_status === "refunded")
+        ? id
+        : null,
+    intakeOrderId: activeIds.has(id) && !order.intake_submitted ? id : null,
+    bookingOrderId: bookings.has(id) ? id : null,
+  }));
 
   return { email, orders };
 }

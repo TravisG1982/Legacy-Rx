@@ -3,7 +3,8 @@ import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useRef, useState } from "react";
 import { FunnelLoading, FunnelShell } from "@/components/layout/FunnelShell";
 import { readFunnel } from "@/features/assessment/funnel-store";
-import { MEDS, isMedKey, type MedKey, type Plan } from "@/features/catalog/legacyrx-data";
+import type { Plan } from "@/features/catalog/legacyrx-data";
+import { checkoutSelection, type CheckoutMed } from "@/features/catalog/checkout-med";
 import { orderMoney } from "@/features/orders/order-progress";
 import { getCheckoutQuote, startCheckout } from "./checkout.functions";
 import { checkoutAssessmentRequired, checkoutStateUnavailable } from "./checkout-offer";
@@ -21,24 +22,19 @@ export function CheckoutPending() {
 export function CheckoutPage() {
   const { med } = route.useParams();
   const { offer: offerId } = route.useSearch();
-  if (!isMedKey(med))
+  const funnel = readFunnel();
+  const selection = checkoutSelection(med, offerId, funnel.plan);
+  if (!selection)
     return (
       <FunnelShell pct={90}>
         <p className="qsub">Unknown treatment.</p>
       </FunnelShell>
     );
-  const funnel = readFunnel();
   const email = funnel.contact?.email;
-  const plan: Plan["id"] = offerId
-    ? "1"
-    : MEDS[med].plans.some((p) => p.id === funnel.plan)
-      ? funnel.plan
-      : MEDS[med].plans[0]!.id;
   return (
     <PaymentForm
-      key={[med, plan, email, offerId].join(":")}
-      med={med}
-      plan={plan}
+      key={[med, selection.plan, email, offerId].join(":")}
+      {...selection}
       email={email}
       offerId={offerId}
     />
@@ -48,11 +44,13 @@ export function CheckoutPage() {
 function PaymentForm({
   med,
   plan,
+  label,
   email,
   offerId,
 }: {
-  med: MedKey;
+  med: CheckoutMed;
   plan: Plan["id"];
+  label: string;
   email?: string;
   offerId?: string;
 }) {
@@ -62,7 +60,6 @@ function PaymentForm({
   const [error, setError] = useState<string | null>(null);
   const [quote, setQuote] = useState<Awaited<ReturnType<typeof getCheckoutQuote>>>();
   const clicked = useRef(false);
-  const planInfo = MEDS[med].plans.find((p) => p.id === plan);
   const needsAssessment = !email || error === checkoutAssessmentRequired;
 
   useEffect(() => {
@@ -115,7 +112,7 @@ function PaymentForm({
     <FunnelShell pct={90} wide title="Pay for your order">
       <p className="qsub mb-4 min-h-6" aria-live="polite">
         {quote
-          ? `${quote.productName} · ${planInfo?.label ?? "Monthly"} · ${orderMoney.format(quote.amountCents / 100)}`
+          ? `${quote.productName} · ${label} · ${orderMoney.format(quote.amountCents / 100)}`
           : email && !error
             ? "Loading checkout amount…"
             : ""}

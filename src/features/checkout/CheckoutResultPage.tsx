@@ -1,10 +1,11 @@
 import { Link, getRouteApi } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { FunnelLoading, FunnelShell } from "@/components/layout/FunnelShell";
-import { getStripeTestOrderStatus } from "./stripe-test-checkout.functions";
-import { openCheckoutIntake, readCheckout, resumeCheckout } from "./checkout.functions";
-import type { MedKey } from "@/features/catalog/legacyrx-data";
+import { useCheckoutStatus } from "./use-checkout-status";
+import { openCheckoutIntake, resumeCheckout } from "./checkout.functions";
+import { ConsultationBooking } from "./ConsultationBooking";
+import type { CheckoutMed } from "@/features/catalog/checkout-med";
 import { orderMoney } from "@/features/orders/order-progress";
 
 const route = getRouteApi("/checkout/result");
@@ -41,67 +42,24 @@ export function CheckoutResultPending() {
 }
 
 function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
-  const load = useServerFn(getStripeTestOrderStatus);
-  const loadOrder = useServerFn(readCheckout);
+  const { state, setState, refresh, pause, updateBooking, unavailable } = useCheckoutStatus({
+    order,
+    o,
+    t,
+  });
   const resume = useServerFn(resumeCheckout);
   const intake = useServerFn(openCheckoutIntake);
-  const [state, setState] = useState<{
-    status: string;
-    orderNumber: string;
-    refundStatus?: string | null;
-    refundedAmountCents?: number;
-    refundFailed?: boolean;
-    cancellationRequested?: boolean;
-    intakeSubmitted?: boolean;
-    intakeNeedsReview?: boolean;
-    canContinueIntake?: boolean;
-  } | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [refresh, setRefresh] = useState(0);
-  const [recoveryMed, setRecoveryMed] = useState<MedKey | null>(null);
-
-  useEffect(() => {
-    const query = order
-      ? () => loadOrder({ data: { orderId: order } })
-      : o && t
-        ? () => load({ data: { orderId: o, token: t } })
-        : null;
-    if (!query) {
-      setError("This order is not available.");
-      return;
-    }
-    let active = true;
-    let tries = 0;
-    let timeout: ReturnType<typeof setTimeout>;
-    const tick = async () => {
-      try {
-        const r = await query();
-        if (!active) return;
-        setError(null);
-        setState(r);
-        // The webhook can lag the redirect, so keep checking briefly while still pending.
-        const pendingRefund = "refundStatus" in r && r.refundStatus === "pending";
-        if ((r.status === "pending_payment" || pendingRefund) && ++tries < 15) {
-          timeout = setTimeout(() => void tick(), 2000);
-        }
-      } catch {
-        if (active) setError("This order is not available.");
-      }
-    };
-    void tick();
-    return () => {
-      active = false;
-      clearTimeout(timeout);
-    };
-  }, [o, t, order, load, loadOrder, refresh]);
+  const [recoveryMed, setRecoveryMed] = useState<CheckoutMed | null>(null);
 
   async function act(action: "resume" | "intake") {
     if (!order || busy) return;
     const data = { orderId: order };
+    pause(true);
     setBusy(true);
     setActionError(null);
+    let recheck = action === "resume";
     try {
       if (action === "resume") {
         const { url } = await resume({ data });
@@ -109,17 +67,26 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
         return;
       }
       const visit = await intake({ data });
-      if (visit.state === "ready") {
+      if (visit.state === "sync" && !state?.bookingStatus) {
+        // The hosted form has no redirect back. Check the second step before leaving.
+        recheck = true;
+      } else if (visit.state === "ready" || visit.state === "sync") {
         window.location.assign(visit.url);
       } else if (visit.state === "cancellation_requested") {
         setState(
           (current) =>
-            current && { ...current, cancellationRequested: true, canContinueIntake: false },
+            current && {
+              ...current,
+              cancellationRequested: true,
+              canContinueIntake: false,
+              bookingStatus: null,
+            },
         );
       } else if (visit.state === "submitted") {
         setState(
           (current) => current && { ...current, intakeSubmitted: true, canContinueIntake: false },
         );
+        recheck = true;
       } else if (visit.state === "assessment_required") {
         setRecoveryMed(visit.med);
       } else if (visit.state === "pending") {
@@ -132,17 +99,18 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
     } catch (failure) {
       setActionError(failure instanceof Error ? failure.message : "Could not update the order.");
     } finally {
+      pause(false);
+      if (recheck) await refresh();
       setBusy(false);
-      if (action === "resume") setRefresh((n) => n + 1);
     }
   }
 
   const refundedAmountCents = state?.refundedAmountCents ?? 0;
   return (
     <FunnelShell pct={100} wide title={paymentStatusTitle}>
-      {error ? (
+      {unavailable ? (
         <p className="qsub" role="alert">
-          {error}{" "}
+          This order is not available.{" "}
           {order && (
             <a href={`/auth?next=${encodeURIComponent(`/checkout/result?order=${order}`)}`}>
               Sign in
@@ -157,7 +125,7 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
               ? "You left Stripe Checkout."
               : (MESSAGES[state.status] ?? "Status unavailable.")}
           </p>
-          {actionError && (
+          {actionError && !state.intakeSubmitted && !state.cancellationRequested && (
             <p className="qsub" role="alert">
               {actionError}
             </p>
@@ -196,6 +164,12 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
               Resume checkout
             </button>
           )}
+          {order && state.bookingStatus === "available" && state.canContinueIntake && (
+            <p className="qsub" role="status">
+              Complete your medical form and schedule your consultation. Return here to finish
+              either step.
+            </p>
+          )}
           {order &&
             state.canContinueIntake &&
             (recoveryMed ? (
@@ -209,9 +183,17 @@ function CheckoutResult({ o, t, order, cancelled }: CheckoutSearch) {
                 disabled={busy}
                 onClick={() => void act("intake")}
               >
-                Continue to medical form
+                {state.bookingStatus ? "Open medical form" : "Continue to medical form"}
               </button>
             ))}
+          {order && state.bookingStatus && (
+            <ConsultationBooking
+              orderId={order}
+              disabled={busy}
+              bookingStatus={state.bookingStatus}
+              onStatus={updateBooking}
+            />
+          )}
         </>
       ) : (
         <PaymentStatusLoading />

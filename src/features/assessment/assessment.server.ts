@@ -1,6 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { useSession } from "@tanstack/react-start/server";
-import { MED_INFO, type MedKey, type Track } from "@/features/catalog/legacyrx-data";
+import { STATES, type MedKey, type Track } from "@/features/catalog/legacyrx-data";
+import { checkoutTrack, type CheckoutMed } from "@/features/catalog/checkout-med";
 import { dateOfBirthStatus } from "./date-of-birth";
 
 const MAX_AGE_SECONDS = 30 * 60;
@@ -110,13 +111,15 @@ export async function finishAssessment(track: Track) {
   await session.update({ ...data, step: 3 });
 }
 
-async function completedAssessment(med: MedKey, email: string) {
+async function completedAssessment(med: CheckoutMed, email: string) {
   const session = await assessmentSession();
   const data = session.data;
+  const track = checkoutTrack(med);
   if (
     data.step !== 3 ||
-    data.track !== MED_INFO[med].track ||
-    !hasRequiredDob(MED_INFO[med].track, data.dateOfBirth) ||
+    data.track !== track ||
+    (med !== "branded" && data.contact && !STATES.includes(data.contact.state)) ||
+    !hasRequiredDob(track, data.dateOfBirth) ||
     !data.expiresAt ||
     data.expiresAt <= Date.now() ||
     !data.emailDigest ||
@@ -132,7 +135,7 @@ export async function requireCompletedAssessment(med: MedKey, email: string) {
   return data.track === "glp1" ? (data.dateOfBirth ?? undefined) : undefined;
 }
 
-export async function completedBelugaContact(med: MedKey, email: string) {
+export async function completedBelugaContact(med: CheckoutMed, email: string) {
   const data = await completedAssessment(med, email);
   if (data.track !== "glp1" || !data.contact || !data.dateOfBirth) {
     throw new Error("Complete the weight-loss assessment again to confirm your details.");
@@ -140,7 +143,7 @@ export async function completedBelugaContact(med: MedKey, email: string) {
   return { ...data.contact, email, dateOfBirth: data.dateOfBirth };
 }
 
-export async function assessmentCheckoutKey(med: MedKey, email: string) {
+export async function assessmentCheckoutKey(med: CheckoutMed, email: string) {
   const data = await completedAssessment(med, email);
   // Keep assessments issued before checkoutId was added usable until their normal expiry.
   return createHmac("sha256", sessionSecret())

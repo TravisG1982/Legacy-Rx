@@ -1,5 +1,6 @@
 import { runWithStartContext } from "@tanstack/start-storage-context";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { tphMonthlyOffer } from "@/features/catalog/tph-monthly.server";
 
 const mocks = vi.hoisted(() => ({
   getUser: vi.fn(),
@@ -10,11 +11,23 @@ const mocks = vi.hoisted(() => ({
   visit: vi.fn(),
   reconcile: vi.fn(),
   getProgress: vi.fn(),
+  bookingRows: vi.fn(),
+  fetch: vi.fn(),
   contact: vi.fn(),
   mode: vi.fn<() => "test" | "live">(),
 }));
 vi.mock("@/integrations/supabase/client.server", () => ({
-  supabaseAdmin: { auth: { getUser: mocks.getUser } },
+  supabaseAdmin: {
+    auth: { getUser: mocks.getUser },
+    from(table: string) {
+      const q = {
+        select: () => q,
+        in: (field: string) => (field === "order_id" ? mocks.bookingRows(table) : q),
+        eq: () => q,
+      };
+      return q;
+    },
+  },
 }));
 vi.mock("@tanstack/react-start/server", async (original) => ({
   ...(await original<typeof import("@tanstack/react-start/server")>()),
@@ -25,8 +38,8 @@ vi.mock("./stripe-checkout-config.server", () => ({
   stripeCheckoutMode: mocks.mode,
   activeStripeCheckout: (mode: string) => ({ mode }),
 }));
-vi.mock("./stripe-order-checkout.server", () => ({
-  CheckoutQuoteChanged: class CheckoutQuoteChanged extends Error {},
+vi.mock("./stripe-order-checkout.server", async (original) => ({
+  ...(await original<typeof import("./stripe-order-checkout.server")>()),
   startStripeOrderCheckout: mocks.begin,
   readBrandedCheckoutQuote: mocks.quote,
   loadCheckoutForViewer: mocks.getPayment,
@@ -34,7 +47,7 @@ vi.mock("./stripe-order-checkout.server", () => ({
 }));
 vi.mock("@/integrations/beluga/beluga-visits.server", () => ({
   continueBelugaOrderVisit: mocks.visit,
-  reconcileBelugaOrderIntake: mocks.reconcile,
+  reconcileBelugaOrderVisit: mocks.reconcile,
 }));
 vi.mock("@/features/assessment/assessment.server", () => ({
   completedBelugaContact: mocks.contact,
@@ -59,6 +72,24 @@ const intake = () =>
   request(() => handlers.openCheckoutIntake_createServerFn_handler({ data: { orderId } }));
 const read = () =>
   request(() => handlers.readCheckout_createServerFn_handler({ data: { orderId } }));
+const book = () =>
+  request(() => handlers.openCheckoutBooking_createServerFn_handler({ data: { orderId } }));
+const masterId = "legacyrx_" + orderId;
+const bookingURL = "https://bookingstaging.belugahealth.com?uuid=" + masterId;
+const syncVisit = {
+  master_id: masterId,
+  order_id: orderId,
+  environment: "test",
+  booking_requirement: "required",
+};
+const visitData = (syncVisitMetaData?: unknown, resolvedStatus = "open") =>
+  Response.json({
+    status: 200,
+    masterId,
+    visitStatus: "holding",
+    resolvedStatus,
+    data: { formObj: { intakeResults: [], syncVisitMetaData } },
+  });
 const offer = {
   pharmacyId: "synthetic",
   patientPreference: [
@@ -83,6 +114,7 @@ const payment = {
   email,
 };
 const paidProgress = {
+  status: "paid",
   payment_status: "paid",
   refund_status: null,
   refund_failed: false,
@@ -107,14 +139,19 @@ beforeEach(() => {
   });
   mocks.getPayment.mockResolvedValue(payment);
   mocks.getProgress.mockResolvedValue(paidProgress);
-  mocks.reconcile.mockResolvedValue("unknown");
+  mocks.bookingRows.mockResolvedValue({ data: [], error: null });
+  vi.stubGlobal("fetch", mocks.fetch);
+  mocks.reconcile.mockResolvedValue({ intake: "unknown", booking: null });
   mocks.begin.mockResolvedValue("https://checkout.stripe.com/example");
   mocks.contact.mockResolvedValue(assessmentContact);
   vi.stubEnv("STRIPE_TEST_ALLOWED_EMAIL", email);
   vi.stubEnv("BELUGA_STAGING_API_KEY", "synthetic-test-key");
   vi.stubEnv("BELUGA_CHECKOUT_CATALOG", catalog("test"));
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
 it("requires a verified Sandbox account and validates the configured intake before payment", async () => {
   mocks.getUser.mockResolvedValueOnce({ data: { user: { id: "owner", email } } });
@@ -130,10 +167,14 @@ it("requires a verified Sandbox account and validates the configured intake befo
 });
 
 it("quotes the configured monthly price and passes only the accepted offer to checkout", async () => {
-  const { brandedOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+  const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
   const priceId = "wegovy-injection-0.25";
-  const terms = brandedProviderOffer.parse({ ...offer, priceId });
-  const offerKey = brandedOfferKey(terms);
+  const terms = brandedProviderOffer.parse({
+    ...offer,
+    priceId,
+    states: tphMonthlyOffer(priceId)!.states,
+  });
+  const offerKey = checkoutOfferKey(terms);
   const data = { med: "sema", plan: "1", email };
   vi.stubEnv(
     "BELUGA_CHECKOUT_CATALOG",
@@ -171,19 +212,118 @@ it("quotes the configured monthly price and passes only the accepted offer to ch
   );
 });
 
+function useMockLiveCheckout() {
+  mocks.mode.mockReturnValue("live");
+  vi.stubEnv("BELUGA_PRODUCTION_API_KEY", "synthetic-live-key");
+  vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "true");
+  vi.stubEnv("BELUGA_WEBHOOK_MODE", "live");
+  vi.stubEnv("BELUGA_WEBHOOK_SECRET", "synthetic-webhook-secret-for-tests");
+}
+
+it("quotes only the activated TPH Favorite and rechecks server-side coverage after a quote", async () => {
+  const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+  const offerId = "809444ac-5671-47dc-9df6-a14ce63eae4d";
+  const priceId = "foundayo-tablet-0.8";
+  const data = { med: "branded", plan: "1", email, offerId };
+  const selected = brandedProviderOffer.parse({ ...tphMonthlyOffer(priceId), offerId });
+  const quote = {
+    productName: "Foundayo tablet 0.8 mg",
+    amountCents: 29900,
+    offerKey: checkoutOfferKey(selected),
+  };
+  useMockLiveCheckout();
+  mocks.authorization.mockReturnValue(null);
+  const configure = (states?: string[]) =>
+    vi.stubEnv(
+      "BELUGA_CHECKOUT_CATALOG",
+      JSON.stringify({
+        mode: "live",
+        monthlyOffers: { [offerId]: { priceId, states } },
+      }),
+    );
+  configure();
+  mocks.quote.mockResolvedValue(quote);
+  expect(
+    (await request(() => handlers.getCheckoutQuote_createServerFn_handler({ data }))).result,
+  ).toEqual(quote);
+  expect(mocks.quote).toHaveBeenCalledWith(
+    expect.objectContaining({ med: "branded", offer: selected }),
+  );
+  const pay = () =>
+    request(() =>
+      handlers.startCheckout_createServerFn_handler({
+        data: {
+          ...data,
+          state: "Kansas",
+          quotedAmount: quote.amountCents,
+          quotedOffer: quote.offerKey,
+        },
+      }),
+    );
+  configure(["KS"]);
+  expect((await pay()).error).toEqual(new Error("This plan is unavailable in your state."));
+  expect(mocks.begin).not.toHaveBeenCalled();
+  configure(["FL"]);
+  expect((await pay()).error).toEqual(
+    new Error("Your checkout offer changed. Refresh this page to review it before paying."),
+  );
+  expect(mocks.begin).not.toHaveBeenCalled();
+  configure();
+  expect((await pay()).result).toEqual({ url: "https://checkout.stripe.com/example" });
+  expect(mocks.begin).toHaveBeenCalledExactlyOnceWith(
+    { mode: "live" },
+    expect.objectContaining({
+      branded: { expectedAmount: quote.amountCents, offer: selected },
+    }),
+  );
+  expect(mocks.fetch).not.toHaveBeenCalled();
+});
+
+it("uses the approved sync coverage from the paid offer even after the catalog changes", async () => {
+  const { belugaCheckoutOffer, brandedProviderOffer, checkoutOfferKey } =
+    await import("./beluga-checkout.server");
+  const offerId = "809444ac-5671-47dc-9df6-a14ce63eae4d";
+  const priceId = "foundayo-tablet-0.8";
+  useMockLiveCheckout();
+  function configure(syncStates: string[]) {
+    vi.stubEnv(
+      "BELUGA_CHECKOUT_CATALOG",
+      JSON.stringify({ mode: "live", monthlyOffers: { [offerId]: { priceId, syncStates } } }),
+    );
+    return belugaCheckoutOffer("live", "branded", "1", offerId);
+  }
+  expect(configure(["CA"])).toBeNull();
+  const selected = brandedProviderOffer.parse(configure(["KS"]));
+  expect(selected.syncStates).toEqual(["KS"]);
+  const changed = brandedProviderOffer.parse(configure([]));
+  expect(checkoutOfferKey(selected)).not.toBe(checkoutOfferKey(changed));
+  mocks.contact.mockResolvedValue({ ...assessmentContact, state: "Kansas" });
+  mocks.getPayment.mockResolvedValue({
+    ...payment,
+    medication: "branded",
+    plan_id: "1",
+    checkout_offer: selected,
+  });
+  mocks.visit.mockImplementation(async (_order, _mode, loadContact) => {
+    const data = await loadContact();
+    return { status: "created", hasBookingStep: data.syncStates?.includes("KS"), formLink };
+  });
+  expect((await intake()).result).toEqual({ state: "sync", url: formLink });
+});
+
 it.each(["offers", "monthlyOffers"] as const)(
   "requires verified coverage before a live %s branded quote or payment",
   async (source) => {
-    const { brandedOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+    const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
     const med = "sema";
     const offerId = source === "monthlyOffers" ? "8b0d8fd1-872b-42bf-ae98-c63557693243" : undefined;
     const data = { med, plan: "1", email, offerId };
-    const entry = { ...offer, priceId: "wegovy-injection-0.25" };
-    const selected = brandedProviderOffer.parse({ ...entry, offerId });
+    const entry = tphMonthlyOffer("wegovy-injection-0.25")!;
+    const selected = brandedProviderOffer.parse({ ...entry, offerId, states: ["FL"] });
     const quoted = {
       amountCents: 34900,
       productName: "Wegovy injection 0.25 mg",
-      offerKey: brandedOfferKey(selected),
+      offerKey: checkoutOfferKey(selected),
     };
     const quote = () => request(() => handlers.getCheckoutQuote_createServerFn_handler({ data }));
     const pay = () =>
@@ -203,11 +343,7 @@ it.each(["offers", "monthlyOffers"] as const)(
         }),
       );
     }
-    mocks.mode.mockReturnValue("live");
-    vi.stubEnv("BELUGA_PRODUCTION_API_KEY", "synthetic-live-key");
-    vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "true");
-    vi.stubEnv("BELUGA_WEBHOOK_MODE", "live");
-    vi.stubEnv("BELUGA_WEBHOOK_SECRET", "synthetic-webhook-secret-for-tests");
+    useMockLiveCheckout();
     mocks.quote.mockResolvedValue(quoted);
 
     configure();
@@ -235,7 +371,7 @@ it.each(["offers", "monthlyOffers"] as const)(
 );
 
 it("quotes either monthly variant from the same assessment path and enforces its state and checkout identity", async () => {
-  const { brandedOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+  const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
   const firstId = "8b0d8fd1-872b-42bf-ae98-c63557693243";
   const secondId = "d8ab4acf-e554-4f6e-b2be-4877b7a79919";
   const first = { ...offer, med: "sema", priceId: "wegovy-injection-0.25", states: ["FL"] };
@@ -257,7 +393,7 @@ it("quotes either monthly variant from the same assessment path and enforces its
     return {
       amountCents: index === 0 ? 34900 : 35900,
       productName: entry.priceId,
-      offerKey: brandedOfferKey(terms),
+      offerKey: checkoutOfferKey(terms),
     };
   });
   mocks.quote.mockResolvedValueOnce(quotes[0]).mockResolvedValueOnce(quotes[1]);
@@ -327,14 +463,14 @@ it("quotes either monthly variant from the same assessment path and enforces its
 });
 
 it("requires a fresh confirmation when a same-price offer changes before payment", async () => {
-  const { brandedOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+  const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
   const original = brandedProviderOffer.parse({ ...offer, priceId: "wegovy-injection-0.25" });
   const data = {
     med: "sema",
     plan: "1",
     email,
     quotedAmount: 34900,
-    quotedOffer: brandedOfferKey(original),
+    quotedOffer: checkoutOfferKey(original),
   };
   for (const changed of [
     { ...original, priceId: "wegovy-injection-0.5" },
@@ -357,11 +493,7 @@ it("requires a fresh confirmation when a same-price offer changes before payment
 });
 
 it("uses the same checkout in live mode only with a live catalog and receiver", async () => {
-  mocks.mode.mockReturnValue("live");
-  vi.stubEnv("BELUGA_PRODUCTION_API_KEY", "synthetic-live-key");
-  vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "true");
-  vi.stubEnv("BELUGA_WEBHOOK_MODE", "live");
-  vi.stubEnv("BELUGA_WEBHOOK_SECRET", "synthetic-webhook-secret-for-tests");
+  useMockLiveCheckout();
   vi.stubEnv("STRIPE_TEST_ALLOWED_EMAIL", "other@example.test");
   expect((await start()).error).toBeTruthy();
   expect(mocks.begin).not.toHaveBeenCalled();
@@ -392,6 +524,288 @@ it("requires an owned paid order and returns the full form link", async () => {
   expect((await intake()).result).toEqual({ state: "ready", url: formLink });
   expect(mocks.getPayment).toHaveBeenLastCalledWith(orderId, "test", { id: "owner", email });
   expect(mocks.visit).toHaveBeenCalledWith(orderId, "test", expect.any(Function));
+});
+
+it("offers both steps for sync visits and discloses the booking URL only on an owned click", async () => {
+  mocks.visit.mockResolvedValue({ status: "created", hasBookingStep: true, formLink });
+  expect((await intake()).result).toEqual({ state: "sync", url: formLink });
+  mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.reconcile.mockResolvedValue({ intake: "unknown", booking: "available" });
+  const before = (await read()).result;
+  expect(before).toMatchObject({ canContinueIntake: true, bookingStatus: "available" });
+  expect(JSON.stringify(before)).not.toContain(bookingURL);
+  mocks.getProgress.mockResolvedValue({ ...paidProgress, intake_submitted: true });
+  expect((await read()).result).toMatchObject({
+    canContinueIntake: false,
+    bookingStatus: "available",
+  });
+  mocks.fetch.mockResolvedValueOnce(visitData());
+  expect((await book()).result).toEqual({ state: "ready", url: bookingURL });
+  expect(mocks.getPayment).toHaveBeenLastCalledWith(orderId, "test", { id: "owner", email });
+  expect(mocks.fetch).toHaveBeenCalledTimes(1);
+});
+
+it("rechecks the same appointment on every click without consuming the invitation", async () => {
+  mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.fetch
+    .mockResolvedValueOnce(visitData())
+    .mockResolvedValueOnce(visitData())
+    .mockResolvedValueOnce(
+      visitData({ triggerEvent: "BOOKING_CREATED", scheduledDate: "2026-12-18T14:00:00.000Z" }),
+    )
+    .mockResolvedValueOnce(visitData({ triggerEvent: "BOOKING_CANCELLED", videoLink: "private" }));
+  for (const expected of [
+    { state: "ready", url: bookingURL },
+    { state: "ready", url: bookingURL },
+    { state: "scheduled" },
+    { state: "cancelled" },
+  ]) {
+    expect((await book()).result).toEqual(expected);
+  }
+  expect(mocks.fetch).toHaveBeenCalledTimes(4);
+  for (const [url, init] of mocks.fetch.mock.calls) {
+    expect(url).toBe("https://api-staging.belugahealth.com/visit/externalFetch/" + masterId);
+    expect(init.method ?? "GET").toBe("GET");
+  }
+});
+
+it("can recover a confirmed sync calendar after intake without an original URL", async () => {
+  mocks.getProgress.mockResolvedValue({ ...paidProgress, intake_submitted: true });
+  mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.fetch.mockResolvedValueOnce(visitData());
+  expect((await book()).result).toEqual({ state: "ready", url: bookingURL });
+});
+
+it("builds a live URL only for a confirmed visit with a matching live lookup", async () => {
+  useMockLiveCheckout();
+  mocks.bookingRows.mockResolvedValue({
+    data: [{ ...syncVisit, environment: "live" }],
+    error: null,
+  });
+  mocks.fetch.mockResolvedValueOnce(visitData());
+  expect((await book()).result).toEqual({
+    state: "ready",
+    url: "https://booking.belugahealth.com?uuid=" + masterId,
+  });
+  expect(mocks.fetch.mock.calls[0][0]).toBe(
+    "https://api.belugahealth.com/visit/externalFetch/" + masterId,
+  );
+});
+
+it("recovers from a transient lookup failure without returning a link on the failed attempt", async () => {
+  mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.fetch.mockRejectedValueOnce(new Error("timeout")).mockResolvedValueOnce(visitData());
+  expect((await book()).result).toBeNull();
+  expect((await book()).result).toEqual({ state: "ready", url: bookingURL });
+});
+
+it.each([
+  undefined,
+  {},
+  { formObj: {} },
+  { formObj: { intakeResults: null } },
+  { formObj: { intakeResults: [{}] } },
+  { formObj: { intakeResults: [], syncVisitMetaData: null } },
+  { formObj: { intakeResults: [], syncVisitMetaData: {} } },
+])("withholds the link for incomplete or malformed readback %o", async (data) => {
+  mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.fetch.mockResolvedValueOnce(
+    Response.json({ status: 200, masterId, visitStatus: "holding", resolvedStatus: "open", data }),
+  );
+  expect((await book()).result).toBeNull();
+});
+
+it("never grants access on the state hint alone or a mismatched readback", async () => {
+  mocks.bookingRows
+    .mockResolvedValueOnce({ data: [{ ...syncVisit, booking_requirement: "check" }], error: null })
+    .mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.fetch.mockResolvedValueOnce(visitData()).mockResolvedValueOnce(
+    Response.json({
+      status: 200,
+      masterId: "legacyrx_other",
+      visitStatus: "holding",
+      resolvedStatus: "open",
+      data: { formObj: { intakeResults: [] } },
+    }),
+  );
+  expect((await book()).result).toBeNull();
+  expect((await book()).result).toBeNull();
+});
+
+it("rejects unowned or unpaid bookings before reading visit data", async () => {
+  mocks.getPayment.mockRejectedValueOnce(new Error("not owned"));
+  expect((await book()).error).toBeTruthy();
+  mocks.getPayment.mockResolvedValueOnce({ ...payment, payment_status: "pending" });
+  expect((await book()).result).toBeNull();
+  expect(mocks.bookingRows).not.toHaveBeenCalled();
+  expect(mocks.fetch).not.toHaveBeenCalled();
+});
+
+it("shows a confirmed booking instead of another scheduling action, independently of intake", async () => {
+  mocks.reconcile.mockResolvedValue({ intake: "unknown", booking: "scheduled" });
+  expect((await read()).result).toMatchObject({
+    bookingStatus: "scheduled",
+    canContinueIntake: true,
+  });
+  mocks.getProgress.mockResolvedValue({ ...paidProgress, intake_submitted: true });
+  expect((await read()).result).toMatchObject({
+    bookingStatus: "scheduled",
+    canContinueIntake: false,
+  });
+});
+
+it.each([
+  { cancellation_requested: true },
+  { consultation_completed: true },
+  { prescription_written: true },
+  { full_refund_requested: true },
+  { refund_status: "pending" },
+  { payment_status: "refunded" },
+  { status: "cancelled" },
+])("blocks a booking if the order changes during the lookup (%o)", async (update) => {
+  mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.fetch.mockImplementationOnce(async () => {
+    mocks.getProgress.mockResolvedValue({ ...paidProgress, ...update });
+    return visitData();
+  });
+  expect((await book()).result).toBeNull();
+  expect((await read()).result).toMatchObject({ bookingStatus: null });
+  expect((await book()).result).toBeNull();
+  expect(mocks.fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each(["BOOKING_CREATED", "BOOKING_RESCHEDULED"])(
+  "keeps an existing %s private and prevents another appointment",
+  async (triggerEvent) => {
+    mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+    mocks.fetch.mockResolvedValueOnce(
+      visitData({
+        triggerEvent,
+        scheduledDate: "2026-12-18T14:00:00.000Z",
+        videoLink: "private",
+        docEmail: "private",
+      }),
+    );
+    expect((await book()).result).toEqual({ state: "scheduled" });
+  },
+);
+
+it("does not send patients to a closed or unverifiable calendar", async () => {
+  mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });
+  mocks.fetch
+    .mockResolvedValueOnce(visitData(undefined, "closed"))
+    .mockResolvedValueOnce(visitData({ triggerEvent: "unknown" }))
+    .mockResolvedValueOnce(
+      visitData({ triggerEvent: "BOOKING_CREATED", scheduledDate: "invalid" }),
+    );
+  expect((await book()).result).toBeNull();
+  expect((await book()).result).toBeNull();
+  expect((await book()).result).toBeNull();
+});
+
+it("does not offer a link for an ordinary visit or another order or environment", async () => {
+  expect((await read()).result).toMatchObject({ bookingStatus: null, canContinueIntake: true });
+  expect((await book()).result).toBeNull();
+  mocks.bookingRows.mockResolvedValue({
+    data: [
+      { ...syncVisit, master_id: "unrelated" },
+      { ...syncVisit, environment: "live" },
+      { ...syncVisit, booking_requirement: null },
+    ],
+    error: null,
+  });
+  expect((await book()).result).toBeNull();
+  expect(mocks.fetch).not.toHaveBeenCalled();
+});
+
+it.each(["branded", "sema"] as const)(
+  "enforces the paid %s coverage after assessment recovery even when the catalog expands",
+  async (med) => {
+    const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
+    const branded = med === "branded";
+    const offerId = "809444ac-5671-47dc-9df6-a14ce63eae4d";
+    const priceId = "foundayo-tablet-0.8";
+    const configure = (states: string[]) =>
+      vi.stubEnv(
+        "BELUGA_CHECKOUT_CATALOG",
+        JSON.stringify({
+          mode: "test",
+          ...(branded
+            ? { monthlyOffers: { [offerId]: { ...offer, med, states, priceId } } }
+            : { offers: { sema: { "3": { ...offer, states } } } }),
+        }),
+      );
+    configure(["FL"]);
+    const terms = brandedProviderOffer.parse({ ...offer, priceId, offerId, states: ["FL"] });
+    const checkout = branded
+      ? await request(() =>
+          handlers.startCheckout_createServerFn_handler({
+            data: {
+              med,
+              plan: "1",
+              email,
+              offerId,
+              quotedOffer: checkoutOfferKey(terms),
+              quotedAmount: 29900,
+              states: ["KS"],
+            },
+          }),
+        )
+      : await start();
+    expect(checkout.result).toEqual({ url: "https://checkout.stripe.com/example" });
+    const reservation = mocks.begin.mock.calls[0][1];
+    const snapshot = reservation.branded?.offer ?? reservation.legacyOffer;
+    mocks.getPayment.mockResolvedValue({
+      ...payment,
+      medication: med,
+      plan_id: reservation.plan,
+      checkout_offer: snapshot,
+    });
+    configure(["FL", "KS"]);
+    const create = vi.fn();
+    mocks.visit.mockImplementation(async (_order, _mode, load) => {
+      create(await load());
+      return { status: "created", formLink };
+    });
+    mocks.contact.mockResolvedValueOnce(null);
+    expect((await intake()).result).toEqual({ state: "assessment_required", med });
+    mocks.contact.mockResolvedValueOnce({ ...assessmentContact, state: "Kansas" });
+    expect((await intake()).result).toEqual({ state: "review" });
+    expect(create).not.toHaveBeenCalled();
+    expect(snapshot.states).toEqual(["FL"]);
+    expect((await intake()).result).toEqual({ state: "ready", url: formLink });
+    expect(create).toHaveBeenCalledExactlyOnceWith({ ...assessmentContact, ...offer });
+  },
+);
+
+it("uses only the saved monthly selection after payment, including after assessment recovery", async () => {
+  const original = { ...payment, medication: "branded", plan_id: "1" };
+  const selected = {
+    ...offer,
+    priceId: "foundayo-tablet-0.8",
+    offerId: "809444ac-5671-47dc-9df6-a14ce63eae4d",
+    states: ["FL"],
+  };
+  mocks.visit.mockImplementation(async (_order, _mode, loadContact) => {
+    expect(await loadContact()).toEqual({ ...assessmentContact, ...offer });
+    return { status: "created", formLink };
+  });
+  for (const snapshot of [
+    null,
+    offer,
+    { ...selected, offerId: undefined },
+    { ...selected, states: undefined },
+    { ...selected, states: [] },
+    { ...selected, states: ["ZZ"] },
+  ]) {
+    mocks.getPayment.mockResolvedValue({ ...original, checkout_offer: snapshot });
+    expect((await intake()).result).toEqual({ state: "review" });
+  }
+  expect(mocks.contact).not.toHaveBeenCalled();
+  mocks.getPayment.mockResolvedValue({ ...original, checkout_offer: selected });
+  mocks.contact.mockRejectedValueOnce(new Error("expired"));
+  expect((await intake()).result).toEqual({ state: "assessment_required", med: "branded" });
+  expect((await intake()).result).toEqual({ state: "ready", url: formLink });
 });
 
 it("continues a frozen branded order and never switches an older order to a newly configured treatment", async () => {
@@ -431,6 +845,12 @@ it("continues a frozen branded order and never switches an older order to a newl
   });
   expect((await intake()).result).toEqual({ state: "ready", url: formLink });
   mocks.getPayment.mockResolvedValue({ ...original, checkout_offer: branded });
+  mocks.visit.mockImplementationOnce(async (_order, _mode, loadContact) => loadContact());
+  expect((await intake()).result).toEqual({ state: "review" });
+  mocks.getPayment.mockResolvedValue({
+    ...original,
+    checkout_offer: { ...branded, states: ["FL"] },
+  });
   mocks.visit.mockImplementationOnce(async (_order, _mode, loadContact) => {
     expect(await loadContact()).toMatchObject(offer);
     return { status: "created", formLink };
@@ -524,7 +944,7 @@ it("shows a confirmed submission and suppresses the form action", async () => {
   });
   expect((await intake()).result).toEqual({ state: "submitted" });
   expect(mocks.visit).not.toHaveBeenCalled();
-  expect(mocks.reconcile).not.toHaveBeenCalled();
+  expect(mocks.reconcile).toHaveBeenCalledWith(orderId, "test", true);
 });
 
 it.each(["consultation_completed", "prescription_written"])(
@@ -541,13 +961,13 @@ it.each(["consultation_completed", "prescription_written"])(
 );
 
 it("reconciles submission when the owner returns to the paid order", async () => {
-  mocks.reconcile.mockResolvedValue("submitted");
+  mocks.reconcile.mockResolvedValue({ intake: "submitted", booking: null });
   expect((await read()).result).toMatchObject({
     status: "paid",
     intakeSubmitted: true,
     canContinueIntake: false,
   });
-  expect(mocks.reconcile).toHaveBeenCalledWith(orderId, "test");
+  expect(mocks.reconcile).toHaveBeenCalledWith(orderId, "test", false);
   expect(mocks.visit).not.toHaveBeenCalled();
   expect(mocks.contact).not.toHaveBeenCalled();
 });
@@ -557,7 +977,7 @@ it.each(["unknown", "retry_exhausted", "review"])(
   async (outcome) => {
     mocks.reconcile.mockImplementationOnce(async () => {
       mocks.getProgress.mockResolvedValue({ ...paidProgress, intake_submitted: true });
-      return outcome;
+      return { intake: outcome, booking: null };
     });
     expect((await read()).result).toMatchObject({
       status: "paid",
@@ -583,12 +1003,13 @@ it.each([
   async (update, expected) => {
     mocks.reconcile.mockImplementationOnce(async () => {
       mocks.getProgress.mockResolvedValue({ ...paidProgress, ...update });
-      return "retry_exhausted";
+      return { intake: "retry_exhausted", booking: "available" };
     });
     expect((await read()).result).toMatchObject({
       ...expected,
       intakeNeedsReview: false,
       canContinueIntake: false,
+      bookingStatus: null,
     });
   },
 );
@@ -605,7 +1026,7 @@ it("skips reconciliation for unauthorized access and orders with a refund in fli
 });
 
 it("returns a support state when creation cannot be retried", async () => {
-  mocks.reconcile.mockResolvedValueOnce("retry_exhausted");
+  mocks.reconcile.mockResolvedValueOnce({ intake: "retry_exhausted", booking: null });
   expect((await read()).result).toMatchObject({
     status: "paid",
     intakeNeedsReview: true,
@@ -616,7 +1037,7 @@ it("returns a support state when creation cannot be retried", async () => {
 });
 
 it("hides the form action for a closed visit without claiming the form was submitted", async () => {
-  mocks.reconcile.mockResolvedValueOnce("review");
+  mocks.reconcile.mockResolvedValueOnce({ intake: "review", booking: null });
   expect((await read()).result).toMatchObject({
     intakeSubmitted: false,
     intakeNeedsReview: true,

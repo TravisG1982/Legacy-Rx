@@ -3,6 +3,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
 import { getMyOrderReceipt, getMyOrders } from "./account.functions";
 import { AccountOrdersPanel } from "./AccountOrdersPanel";
+import { AccountConsultationBooking } from "@/features/checkout/ConsultationBooking";
 import { ClinicalProgress, PaymentProgress } from "@/features/orders/OrderProgress";
 import { FulfillmentProgress } from "@/features/orders/FulfillmentProgress";
 import { orderMoney } from "@/features/orders/order-progress";
@@ -76,6 +77,7 @@ function AccountOrders({ initial, userId }: { initial: AccountOrdersData; userId
                 Complete Intake
               </Link>
             )}
+            {o.bookingOrderId && <AccountConsultationBooking orderId={o.bookingOrderId} />}
           </div>
         </div>
       ))}

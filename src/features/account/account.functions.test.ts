@@ -5,6 +5,8 @@ const mocks = vi.hoisted(() => ({
   tables: [] as string[],
   columns: "",
   rows: [] as Record<string, unknown>[],
+  bookingIds: vi.fn(),
+  bookingRows: vi.fn(),
   adminRole: null as "owner" | "staff" | null,
   adminRoleError: false,
   adminRoleFilter: vi.fn(),
@@ -53,6 +55,18 @@ vi.mock("@/integrations/supabase/client.server", () => {
     supabaseAdmin: {
       from: (t: string) => {
         mocks.tables.push(t);
+        if (t === "beluga_visits") {
+          const query = {
+            select: () => query,
+            in: (field: string, ids: string[]) => {
+              if (field !== "order_id") return query;
+              mocks.bookingIds(field, ids);
+              return mocks.bookingRows();
+            },
+            eq: () => query,
+          };
+          return query;
+        }
         if (t === "admin_roles") {
           return {
             select: () => ({
@@ -117,6 +131,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.tables.length = 0;
   mocks.signedIn = true;
+  mocks.bookingRows.mockResolvedValue({ data: [], error: null });
   mocks.adminRole = null;
   mocks.adminRoleError = false;
   mocks.verifiedAccountEmail.mockResolvedValue("verified@example.com");
@@ -163,7 +178,7 @@ describe("account route data (synthetic)", () => {
       "LRX-1",
       "LRX-3",
     ]);
-    expect(mocks.tables).toEqual(["order_fulfillment_overviews"]);
+    expect(mocks.tables).toEqual(["order_fulfillment_overviews", "beluga_visits"]);
     expect(mocks.verifiedAccountEmail).toHaveBeenCalledWith("user-1");
     expect(mocks.setResponseHeader).toHaveBeenCalledWith("Cache-Control", "no-store");
   });
@@ -183,6 +198,7 @@ describe("account data (synthetic)", () => {
           email: "Verified@Example.com",
           receiptOrderId: orderId,
           intakeOrderId: orderId,
+          bookingOrderId: null,
         },
         {
           order_number: "LRX-3",
@@ -190,12 +206,66 @@ describe("account data (synthetic)", () => {
           email: "verified@example.com",
           receiptOrderId: null,
           intakeOrderId: null,
+          bookingOrderId: null,
         },
       ],
     });
-    expect(mocks.tables).toEqual(["order_fulfillment_overviews", "admin_roles"]);
+    expect(mocks.tables).toEqual(["order_fulfillment_overviews", "beluga_visits", "admin_roles"]);
     expect(mocks.columns).toContain("consultation_completed");
     expect(mocks.columns).not.toMatch(/fuzerx|stripe|payload|master_id/);
+  });
+
+  it("offers booking after intake only to the verified patient and never embeds the URL in orders", async () => {
+    mocks.rows[0] = { ...mocks.rows[0], intake_submitted: true };
+    mocks.rows.push({ ...mocks.rows[0], id: "unrelated", email: "other@example.com" });
+    const master = "legacyrx_" + orderId;
+    mocks.bookingRows.mockResolvedValue({
+      data: [
+        {
+          order_id: orderId,
+          master_id: master,
+          environment: "live",
+          booking_requirement: "required",
+        },
+      ],
+      error: null,
+    });
+    const { result } = await callAccountFunction("getMyOrders");
+    expect(mocks.bookingIds).toHaveBeenCalledWith("order_id", [orderId]);
+    expect(result.orders[0]).toMatchObject({ bookingOrderId: orderId, intakeOrderId: null });
+    expect(JSON.stringify(result)).not.toMatch(/booking_requirement|belugahealth|master_id/);
+    expect(result.orders[1].bookingOrderId).toBeNull();
+  });
+
+  it("keeps a recovered consultation visible when the link is missing after submission", async () => {
+    mocks.rows[0] = { ...mocks.rows[0], intake_submitted: true };
+    mocks.bookingRows.mockResolvedValue({
+      data: [
+        {
+          order_id: orderId,
+          master_id: "legacyrx_" + orderId,
+          environment: "live",
+          booking_requirement: "check",
+        },
+      ],
+      error: null,
+    });
+    const { result } = await callAccountFunction("getMyOrders");
+    expect(result.orders[0]).toMatchObject({ bookingOrderId: orderId, intakeOrderId: null });
+    expect(JSON.stringify(result)).not.toMatch(/booking_requirement|schedule_link|master_id/);
+  });
+
+  it.each([
+    { consultation_completed: true },
+    { prescription_written: true },
+    { refund_status: "pending" },
+    { full_refund_requested: true },
+    { cancellation_requested: true },
+  ])("withholds closed booking actions (%o)", async (change) => {
+    mocks.rows[0] = { ...mocks.rows[0], ...change };
+    const { result } = await callAccountFunction("getMyOrders");
+    expect(result.orders[0]).toMatchObject({ bookingOrderId: null, intakeOrderId: null });
+    expect(mocks.bookingIds).not.toHaveBeenCalled();
   });
 
   it.each(["owner", "staff"] as const)("returns the current %s role as a boolean", async (role) => {

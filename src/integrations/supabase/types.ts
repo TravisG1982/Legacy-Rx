@@ -122,6 +122,7 @@ export type Database = {
           creation_error_code: string | null;
           creation_retry_attempted: boolean;
           intake_confirmed_at: string | null;
+          booking_requirement: "check" | "required" | null;
           created_at: string;
           beluga_created_at: string | null;
           form_link: string | null;
@@ -136,6 +137,7 @@ export type Database = {
           creation_error_code?: string | null;
           creation_retry_attempted?: boolean;
           intake_confirmed_at?: string | null;
+          booking_requirement?: "check" | "required" | null;
           created_at?: string;
           beluga_created_at?: string | null;
           form_link?: string | null;
@@ -146,6 +148,7 @@ export type Database = {
           creation_error_code?: string | null;
           creation_retry_attempted?: boolean;
           intake_confirmed_at?: string | null;
+          booking_requirement?: "check" | "required" | null;
           beluga_created_at?: string | null;
           form_link?: string | null;
         };
