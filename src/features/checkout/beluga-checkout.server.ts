@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { completedBelugaContact } from "@/features/assessment/assessment.server";
 import { belugaApiConfigured, belugaIntakeSchema } from "@/integrations/beluga/beluga-api.server";
+import { initialWeightLossSyncStates } from "@/integrations/beluga/beluga-booking.server";
 import {
   belugaWebhookEnvironment,
   type BelugaEnvironment,
@@ -25,9 +26,13 @@ export const providerOffer = belugaIntakeSchema
   .pick({
     pharmacyId: true,
     patientPreference: true,
-    syncStates: true,
   })
-  .extend({ states });
+  .extend({
+    // Legacy quote hashes and reserved orders include this field. The intake
+    // schema strips it before applying the state and visit-type rule.
+    syncStates: z.array(z.enum(initialWeightLossSyncStates)).optional(),
+    states,
+  });
 export type ProviderOffer = z.infer<typeof providerOffer>;
 export const brandedProviderOffer = providerOffer.extend({
   priceId: brandedPriceId,
@@ -100,6 +105,7 @@ export function belugaCheckoutOffer(
 
   const verified = tphMonthlyOffer(entry.priceId, entry.states);
   if (!verified) return null;
+  // Preserve the existing snapshot format for in-flight checkouts.
   const favorite = { ...verified, offerId, syncStates: entry.syncStates };
   if (!("patientPreference" in entry)) {
     // Only the live catalog can resolve a short reference to a production Favorite.

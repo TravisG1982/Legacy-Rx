@@ -71,7 +71,8 @@ export async function checkBooking(orderId: string, environment: BelugaEnvironme
     .read(visit.master_id)
     .catch(() => null);
   const status = bookingStatusForVisit(visit, data);
-  if (status === "scheduled" || status === "cancelled") return { state: status };
-  if (status !== "available") return null;
+  if (status === "scheduled") return { state: status };
+  // BOOKING_CANCELLED releases a slot. The visit must still be open and paid.
+  if (status !== "available" && status !== "cancelled") return null;
   return { state: "ready" as const, url: hostedBelugaBookingLink(environment, visit.master_id) };
 }

@@ -5,6 +5,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { tphMonthlyOffer } from "@/features/catalog/tph-monthly.server";
 import { belugaStateCodes } from "@/features/catalog/beluga-states";
 import { buildBelugaIntake } from "@/integrations/beluga/beluga-api.server";
+import { requiresSyncVisit } from "@/integrations/beluga/beluga-booking.server";
 
 let db: PGlite;
 let preMigrationOrder: string;
@@ -80,6 +81,9 @@ beforeAll(async () => {
     "20261016091748_create_orders.sql",
     "20261016091800_add_order_fulfillment_fields.sql",
     "20261016091809_add_subscriptions_coupons_accounts.sql",
+    "20261016091814_add_fuse_brand_order_fields.sql",
+    "20261021120000_claim_verified_guest_records.sql",
+    "20261021120100_revoke_account_email_claims_client_grants.sql",
     "20261023120000_admin_roles_and_audit.sql",
     "20261117120000_beluga_webhook_receiver.sql",
     "20261130120000_beluga_visit_creation.sql",
@@ -125,6 +129,47 @@ it("reserves one order per assessment and gives fresh assessments their own orde
     "insert into beluga_visits(master_id,environment,order_id) values('local-synthetic','test',$1)",
     [first],
   );
+});
+
+it("links a paid guest order and its submitted intake only to the matching verified account", async () => {
+  const email = "guest_claim@example.test";
+  const {
+    rows: [guest],
+  } = await db.query<{ id: string }>(
+    `select reserve_stripe_order_checkout(null,$1,'live',$2,'guest-before-signup','sema','1',
+      'Example',19900,'https://example.test/status') id`,
+    [email, ACCOUNT],
+  );
+  const order = guest!.id;
+  await apply(order, { mode: "live", session: "cs_fixture_" + order });
+  const masterId = "legacyrx_" + order;
+  await db.query("insert into beluga_visits(master_id,environment,order_id) values($1,'live',$2)", [
+    masterId,
+    order,
+  ]);
+  await receiveBeluga("live", { masterId, event: "FORM_SUBMITTED" });
+  const account = "befc0870-480d-4d14-9806-2b79ecd9c906";
+  const other = "f9f186ad-b889-46e3-ad41-94556ff27af6";
+  await db.query(
+    "insert into auth.users (id,email,email_confirmed_at) values ($1,$2,null),($3,'guestXclaim@example.test',now())",
+    [account, email.toUpperCase(), other],
+  );
+  const claim = (id: string) => db.query("select claim_verified_guest_records($1)", [id]);
+  const view = async () =>
+    (
+      await db.query(
+        "select user_id,payment_status,intake_submitted from order_fulfillment_overviews where id=$1",
+        [order],
+      )
+    ).rows[0];
+  const progress = { payment_status: "paid", intake_submitted: true };
+  await claim(other);
+  await expect(claim(account)).rejects.toThrow(/confirmed email/);
+  expect(await view()).toEqual({ ...progress, user_id: null });
+  await db.query("update auth.users set email_confirmed_at=now() where id=$1", [account]);
+  await claim(account);
+  await claim(account);
+  expect(await view()).toEqual({ ...progress, user_id: account });
 });
 
 it("keeps visit creation diagnostics nullable, allowlisted and restricted to the service role", async () => {
@@ -1270,7 +1315,7 @@ it("maps every seeded monthly price to a distinct TPH Favorite and reserves the 
     for (const price of rows) {
       const offer = tphMonthlyOffer(price.id)!;
       expect([...offer.states].sort()).toEqual(states);
-      const { formObj, pharmacyId } = buildBelugaIntake("fixture", {
+      const input = {
         ...offer,
         firstName: "Sample",
         lastName: "Person",
@@ -1278,7 +1323,16 @@ it("maps every seeded monthly price to a distinct TPH Favorite and reserves the 
         state: "District of Columbia",
         email: "qa@example.test",
         dateOfBirth: "1990-01-01",
+      };
+      const { formObj, pharmacyId } = buildBelugaIntake("fixture", input);
+      const syncStates = Object.keys(belugaStateCodes).flatMap((state) => {
+        const visit = buildBelugaIntake("fixture", { ...input, state });
+        const code = visit.formObj.state;
+        return requiresSyncVisit(code, { stage: "initial", visitType: visit.visitType })
+          ? [code]
+          : [];
       });
+      expect(syncStates.sort()).toEqual(["KS", "LA", "MS", "NM", "WV"]);
       expect(pharmacyId).toBe("271328");
       expect(formObj.state).toBe("DC");
       expect(formObj).not.toHaveProperty("states");
@@ -1290,6 +1344,22 @@ it("maps every seeded monthly price to a distinct TPH Favorite and reserves the 
       expect(preference.name.includes("Oral Tablet")).toBe(form === "tablet");
       expect(preference.strength.split("/")[0]).toBe(price.strength.toUpperCase());
       expect(preference.refills).toBe("0");
+      // The LegacyRX Favorites API parameters differ from the pharmacy's 30-day pricing unit.
+      const tablet = form === "tablet";
+      expect(preference.daysSupply).toBe(
+        tablet || price.id === "wegovy-injection-0.5" ? "30" : "28",
+      );
+      if (tablet) {
+        expect(preference.quantity).toBe("30");
+      } else if (brand === "Zepbound") {
+        expect(preference.name).toContain("KwikPen");
+        expect(preference.quantity).toBe("2.4");
+      } else if (price.id === "wegovy-injection-7.2") {
+        expect(preference.name).toContain("Wegovy HD");
+        expect(preference.quantity).toBe("4");
+      } else {
+        expect(preference.quantity).toBe(preference.strength.endsWith("/0.5ML") ? "2" : "3");
+      }
       expect(offer.priceId).toBe(price.id);
       const key = "monthly-" + price.id;
       await db.query(

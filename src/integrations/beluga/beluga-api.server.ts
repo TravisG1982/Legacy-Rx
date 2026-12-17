@@ -3,7 +3,7 @@ import { dateOfBirthStatus } from "@/features/assessment/date-of-birth.ts";
 import { belugaStateCodes } from "@/features/catalog/beluga-states.ts";
 import type { BelugaCreationErrorCode } from "./beluga-visit-diagnostics";
 import { matchesBelugaBooking, matchesBelugaForm } from "./beluga-links.server.ts";
-import { syncVisitStates } from "./beluga-booking.server.ts";
+import { requiresSyncVisit } from "./beluga-booking.server.ts";
 import type { BelugaEnvironment } from "./beluga-webhook.server.ts";
 
 const nonempty = z.string().trim().min(1);
@@ -31,8 +31,6 @@ export const belugaIntakeSchema = z.object({
   dateOfBirth: z.string().refine((dob) => dateOfBirthStatus(dob) === "adult"),
   pharmacyId: nonempty,
   patientPreference: z.array(belugaPreferenceSchema).min(1),
-  // Server-only offer metadata. Never send this to the hosted intake.
-  syncStates: z.array(z.enum(syncVisitStates)).optional(),
 });
 
 export type BelugaIntake = z.input<typeof belugaIntakeSchema>;
@@ -58,8 +56,10 @@ const readbackSchema = z.object({
   resolvedStatus: z.enum(["open", "closed"]).optional(),
   data: z
     .object({
+      visitType: z.unknown().optional(),
       formObj: z
         .object({
+          state: z.unknown().optional(),
           intakeResults: z.unknown(),
           syncVisitMetaData: z.unknown().optional(),
         })
@@ -74,6 +74,17 @@ const scheduledVisit = z.object({
 
 const cancelledVisit = z.object({ triggerEvent: z.literal("BOOKING_CANCELLED") });
 
+// Only initial weight-loss visits are created by this checkout. Project the
+// rule from the matched visit without storing or exposing the patient's state.
+function readbackSyncRequired(data: z.infer<typeof readbackSchema>["data"]) {
+  if (data?.visitType === undefined) return undefined;
+  if (data.visitType !== "weightloss") return false;
+  const state = data.formObj?.state;
+  if (typeof state !== "string" || !Object.values(belugaStateCodes).includes(state))
+    return undefined;
+  return requiresSyncVisit(state, { stage: "initial", visitType: data.visitType });
+}
+
 // S-118: an absent field on a valid form means no booking has been received.
 // Null, malformed metadata and a missing parent are not absence signals.
 function bookingStatus(data: z.infer<typeof readbackSchema>["data"], validIntake: boolean) {
@@ -81,7 +92,7 @@ function bookingStatus(data: z.infer<typeof readbackSchema>["data"], validIntake
   if (!form) return "unverified";
   const booking = form.syncVisitMetaData;
   if (booking === undefined) return validIntake ? "not_booked" : "unverified";
-  if (cancelledVisit.safeParse(booking).success) return "cancelled";
+  if (cancelledVisit.safeParse(booking).success) return validIntake ? "cancelled" : "unverified";
   return scheduledVisit.safeParse(booking).success ? "scheduled" : "unverified";
 }
 const intakeAnswersSchema = z.array(z.object({ question: z.string().min(1), answer: z.string() }));
@@ -136,11 +147,7 @@ export function buildBelugaIntake(masterId: string, input: BelugaIntake) {
 }
 
 type Creation =
-  | {
-      state: "created";
-      formLink: string | null;
-      booking: "confirmed" | "invalid" | null;
-    }
+  | { state: "created"; formLink: string | null }
   | { state: "duplicate"; reason: "duplicate_master_id" }
   | { state: "uncertain" | "rejected"; reason: BelugaCreationErrorCode };
 
@@ -223,12 +230,7 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
           const { masterId, formLink, scheduleLink } = success.data.data;
           const form = matchesBelugaForm(formLink, environment, masterId) ? formLink : null;
           const booking = matchesBelugaBooking(scheduleLink, environment, masterId);
-          if (form || booking)
-            return {
-              state: "created",
-              formLink: form,
-              booking: booking ? "confirmed" : scheduleLink == null ? null : "invalid",
-            };
+          if (form || booking) return { state: "created", formLink: form };
         }
         const failure = errorSchema.safeParse(body);
         if (failure.success && failure.data.error === "Duplicate masterId") {
@@ -267,6 +269,7 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
               : "submitted";
           return {
             intake,
+            syncRequired: readbackSyncRequired(data),
             booking: bookingStatus(data, answers.success),
             formStatus:
               visitStatus === "resolved" || visitStatus === "canceled"

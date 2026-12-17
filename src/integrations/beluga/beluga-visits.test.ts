@@ -3,6 +3,8 @@ import type { Database } from "@/integrations/supabase/types";
 import { belugaVisitClient, buildBelugaIntake, type BelugaIntake } from "./beluga-api.server";
 import { continueBelugaOrderVisit, reconcileBelugaOrderVisit } from "./beluga-visits.server";
 import { hostedBelugaBookingLink } from "./beluga-links.server";
+import { requiresSyncVisit } from "./beluga-booking.server";
+import { belugaStateCodes } from "@/features/catalog/beluga-states";
 
 type Row = Database["public"]["Tables"]["beluga_visits"]["Row"];
 const { rows, refuseResultWrite, fetchMock } = vi.hoisted(() => ({
@@ -106,6 +108,7 @@ const found = (
   });
 const missing = () => Response.json({ status: 400, error: "Visit not found" });
 const open = (data = input) => continueBelugaOrderVisit(orderId, "test", async () => data);
+const openSync = () => open({ ...input, state: "Kansas" });
 const readIntake = async (environment: "test" | "live" = "test") =>
   (await reconcileBelugaOrderVisit(orderId, environment, false)).intake;
 
@@ -142,6 +145,16 @@ afterEach(() => {
 });
 
 describe("Beluga outbound workflow", () => {
+  it("distinguishes initial visit types and excludes follow-ups in all 50 states and DC", () => {
+    for (const code of Object.values(belugaStateCodes)) {
+      const initial = (visitType: string) =>
+        requiresSyncVisit(code, { stage: "initial", visitType });
+      expect(initial("weightloss")).toBe(["WV", "KS", "NM", "MS", "LA"].includes(code));
+      expect(initial("other")).toBe(["WV", "KS", "NM"].includes(code));
+      expect(requiresSyncVisit(code, { stage: "followup" })).toBe(false);
+    }
+  });
+
   it("maps the assessment DOB and actual state, and stores the validated form link", async () => {
     fetchMock.mockImplementationOnce(async () => {
       expect(rows.get(id)?.creation_status).toBe("uncertain");
@@ -186,12 +199,12 @@ describe("Beluga outbound workflow", () => {
 
   it("keeps the returned sync link available after the patient submits the questionnaire", async () => {
     fetchMock.mockResolvedValueOnce(syncCreated()).mockResolvedValueOnce(found(syntheticAnswers));
-    await expect(open()).resolves.toMatchObject({ hasBookingStep: true, formLink: link });
+    await expect(openSync()).resolves.toMatchObject({ hasBookingStep: true, formLink: link });
     expect(rows.get(id)).toMatchObject({
       booking_requirement: "required",
       form_link: link,
     });
-    await expect(open()).resolves.toMatchObject({
+    await expect(openSync()).resolves.toMatchObject({
       hasBookingStep: true,
       formLink: null,
       intakeSubmitted: true,
@@ -201,7 +214,10 @@ describe("Beluga outbound workflow", () => {
 
   it("keeps the booking link when only intake needs to be recovered", async () => {
     fetchMock.mockResolvedValueOnce(syncCreated(bookingLink, null)).mockResolvedValueOnce(found());
-    await expect(open()).resolves.toMatchObject({ hasBookingStep: true, formLink: recoveredLink });
+    await expect(openSync()).resolves.toMatchObject({
+      hasBookingStep: true,
+      formLink: recoveredLink,
+    });
     expect(rows.get(id)?.booking_requirement).toBe("required");
   });
 
@@ -227,7 +243,7 @@ describe("Beluga outbound workflow", () => {
           },
         }),
       );
-    await open();
+    await openSync();
     await expect(reconcileBelugaOrderVisit(orderId, "test", false)).resolves.toEqual({
       intake: "unknown",
       booking: "available",
@@ -260,7 +276,7 @@ describe("Beluga outbound workflow", () => {
       .mockResolvedValueOnce(syncCreated())
       .mockResolvedValueOnce(found())
       .mockResolvedValueOnce(found());
-    await open();
+    await openSync();
     const before = rows.get(id);
     const checks = await Promise.all(
       [false, true].map((submitted) => reconcileBelugaOrderVisit(orderId, "test", submitted)),
@@ -276,14 +292,14 @@ describe("Beluga outbound workflow", () => {
   });
 
   it.each(["West Virginia", "Kansas", "New Mexico", "Louisiana", "Mississippi"])(
-    "recovers a confirmed offer after a lost response without a second visit in %s",
+    "recovers the initial weight-loss calendar after a timeout without a second visit in %s",
     async (state) => {
       fetchMock
         .mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"))
         .mockResolvedValueOnce(found())
         .mockResolvedValueOnce(found(syntheticAnswers))
         .mockResolvedValueOnce(found(syntheticAnswers));
-      const visit = await open({ ...input, state, syncStates: ["WV", "KS", "NM", "LA", "MS"] });
+      const visit = await open({ ...input, state });
       expect(visit).toMatchObject({
         status: "created",
         formLink: recoveredLink,
@@ -307,7 +323,7 @@ describe("Beluga outbound workflow", () => {
       .mockRejectedValueOnce(new Error("offline"))
       .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValueOnce(found(syntheticAnswers));
-    await expect(open({ ...input, state: "Kansas", syncStates: ["KS"] })).rejects.toThrow();
+    await expect(openSync()).rejects.toThrow();
     expect(rows.get(id)?.creation_status).toBe("uncertain");
     expect(await reconcileBelugaOrderVisit(orderId, "test", true)).toEqual({
       intake: "submitted",
@@ -315,9 +331,9 @@ describe("Beluga outbound workflow", () => {
     });
   });
 
-  it("does not offer a calendar for a configured form-only visit in a potential sync state", async () => {
-    fetchMock.mockResolvedValueOnce(created());
-    expect(await open({ ...input, state: "Kansas", syncStates: ["WV"] })).toMatchObject({
+  it("does not turn an async state into a sync visit even with an unexpected calendar URL", async () => {
+    fetchMock.mockResolvedValueOnce(syncCreated());
+    expect(await open()).toMatchObject({
       hasBookingStep: false,
     });
     expect(await reconcileBelugaOrderVisit(orderId, "test", true)).toEqual({
@@ -326,34 +342,48 @@ describe("Beluga outbound workflow", () => {
     });
   });
 
-  it.each(["West Virginia", "Kansas", "New Mexico", "Louisiana", "Mississippi"])(
-    "retains a missing-link warning after a lost POST and intake recovery in %s",
-    async (state) => {
-      fetchMock
-        .mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"))
-        .mockResolvedValueOnce(found())
-        .mockResolvedValueOnce(found(syntheticAnswers))
-        .mockResolvedValueOnce(found(syntheticAnswers));
-      expect(await open({ ...input, state })).toMatchObject({
-        status: "created",
-        formLink: recoveredLink,
-        hasBookingStep: true,
-      });
-      expect(rows.get(id)).toMatchObject({ booking_requirement: "check" });
-      expect(await reconcileBelugaOrderVisit(orderId, "test", false)).toEqual({
-        intake: "submitted",
-        booking: "missing_link",
-      });
-      expect(await reconcileBelugaOrderVisit(orderId, "test", true)).toEqual({
-        intake: "submitted",
-        booking: "missing_link",
-      });
-      expect(rows.get(id)).toMatchObject({ form_link: null, booking_requirement: "check" });
-      expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
-    },
-  );
+  it("reconciles an earlier check hint without storing the patient's state or answers", async () => {
+    Object.assign(rows.get(id)!, { creation_status: "created", booking_requirement: "check" });
+    fetchMock.mockResolvedValueOnce(found(syntheticAnswers)).mockResolvedValueOnce(
+      Response.json({
+        status: 200,
+        masterId: id,
+        visitStatus: "holding",
+        resolvedStatus: "open",
+        data: {
+          visitType: "weightloss",
+          formObj: { state: "MS", intakeResults: syntheticAnswers },
+        },
+      }),
+    );
+    const read = () => reconcileBelugaOrderVisit(orderId, "test", true);
+    expect((await read()).booking).toBe("missing_link");
+    expect(await read()).toEqual({ intake: "submitted", booking: "available" });
+    expect(JSON.stringify(rows.get(id))).not.toMatch(/"MS"|discard/);
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(
+      true,
+    );
+  });
 
-  it("keeps the recovery hint when the submission webhook arrives before readback", async () => {
+  it("opens the form directly when a legacy hint resolves to an async visit", async () => {
+    Object.assign(rows.get(id)!, { creation_status: "created", booking_requirement: "check" });
+    fetchMock.mockImplementation(async () =>
+      Response.json({
+        status: 200,
+        masterId: id,
+        visitStatus: "holding",
+        resolvedStatus: "open",
+        data: { visitType: "weightloss", formObj: { state: "FL", intakeResults: [] } },
+      }),
+    );
+    expect((await reconcileBelugaOrderVisit(orderId, "test", false)).booking).toBeNull();
+    // Both the recovered and subsequently cached form must agree with the status page.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await open()).toMatchObject({ formLink: recoveredLink, hasBookingStep: false });
+    }
+  });
+
+  it("keeps the sync requirement but withholds booking while readback is unavailable", async () => {
     fetchMock
       .mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"))
       .mockRejectedValueOnce(new Error("offline"))
@@ -361,7 +391,7 @@ describe("Beluga outbound workflow", () => {
     await expect(open({ ...input, state: "Kansas" })).rejects.toThrow();
     expect(rows.get(id)).toMatchObject({
       creation_status: "uncertain",
-      booking_requirement: "check",
+      booking_requirement: "required",
     });
     expect(await reconcileBelugaOrderVisit(orderId, "test", true)).toEqual({
       intake: "submitted",
@@ -380,7 +410,7 @@ describe("Beluga outbound workflow", () => {
     });
   });
 
-  it("keeps the original form usable when Beluga omits the link for a possible sync visit", async () => {
+  it("keeps the form usable and recovers the missing calendar only while the visit is open", async () => {
     fetchMock
       .mockResolvedValueOnce(created())
       .mockResolvedValueOnce(found())
@@ -389,7 +419,7 @@ describe("Beluga outbound workflow", () => {
       formLink: link,
       hasBookingStep: true,
     });
-    expect((await reconcileBelugaOrderVisit(orderId, "test", false)).booking).toBe("missing_link");
+    expect((await reconcileBelugaOrderVisit(orderId, "test", false)).booking).toBe("available");
     expect((await reconcileBelugaOrderVisit(orderId, "test", true)).booking).toBeNull();
   });
 
@@ -416,7 +446,7 @@ describe("Beluga outbound workflow", () => {
     fetchMock
       .mockResolvedValueOnce(syncCreated())
       .mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"));
-    await open();
+    await openSync();
     await expect(reconcileBelugaOrderVisit(orderId, "test", true)).resolves.toEqual({
       intake: "submitted",
       booking: "unverified",
@@ -436,8 +466,8 @@ describe("Beluga outbound workflow", () => {
     recoveredLink,
   ])("ignores an invalid booking destination without breaking intake (%s)", async (value) => {
     fetchMock.mockResolvedValueOnce(syncCreated(value));
-    await expect(open()).resolves.toMatchObject({ hasBookingStep: value != null, formLink: link });
-    expect(rows.get(id)?.booking_requirement).toBe(value == null ? null : "check");
+    await expect(open()).resolves.toMatchObject({ hasBookingStep: false, formLink: link });
+    expect(rows.get(id)?.booking_requirement).toBeNull();
   });
 
   it("keeps confirmed sync coverage on an invalid calendar URL and waits for a matching lookup", async () => {
@@ -448,7 +478,7 @@ describe("Beluga outbound workflow", () => {
       .mockResolvedValueOnce(found())
       .mockResolvedValueOnce(found(syntheticAnswers));
 
-    await expect(open({ ...input, state: "Kansas", syncStates: ["KS"] })).resolves.toMatchObject({
+    await expect(openSync()).resolves.toMatchObject({
       hasBookingStep: true,
       formLink: link,
     });
@@ -466,8 +496,9 @@ describe("Beluga outbound workflow", () => {
     fetchMock
       .mockImplementationOnce(() => new Promise<Response>((resolve) => (finish = resolve)))
       .mockResolvedValueOnce(found(syntheticAnswers));
-    const first = open();
+    const first = openSync();
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(rows.get(id)?.booking_requirement).toBe("required");
     await expect(readIntake()).resolves.toBe("submitted");
     finish(syncCreated());
     await expect(first).resolves.toMatchObject({

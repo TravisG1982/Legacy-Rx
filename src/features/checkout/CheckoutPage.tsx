@@ -3,11 +3,13 @@ import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useRef, useState } from "react";
 import { FunnelLoading, FunnelShell } from "@/components/layout/FunnelShell";
 import { readFunnel } from "@/features/assessment/funnel-store";
+import { useSessionUserId } from "@/features/auth/use-session-user-id";
 import type { Plan } from "@/features/catalog/legacyrx-data";
 import { checkoutSelection, type CheckoutMed } from "@/features/catalog/checkout-med";
 import { orderMoney } from "@/features/orders/order-progress";
 import { getCheckoutQuote, startCheckout } from "./checkout.functions";
 import { checkoutAssessmentRequired, checkoutStateUnavailable } from "./checkout-offer";
+import { useCheckoutRedirect } from "./use-checkout-redirect";
 
 const route = getRouteApi("/checkout/$med");
 
@@ -22,6 +24,8 @@ export function CheckoutPending() {
 export function CheckoutPage() {
   const { med } = route.useParams();
   const { offer: offerId } = route.useSearch();
+  const userId = useSessionUserId();
+  if (userId === undefined) return <CheckoutPending />;
   const funnel = readFunnel();
   const selection = checkoutSelection(med, offerId, funnel.plan);
   if (!selection)
@@ -33,8 +37,9 @@ export function CheckoutPage() {
   const email = funnel.contact?.email;
   return (
     <PaymentForm
-      key={[med, selection.plan, email, offerId].join(":")}
+      key={[userId, med, selection.plan, email, offerId].join(":")}
       {...selection}
+      guest={userId === null}
       email={email}
       offerId={offerId}
     />
@@ -42,12 +47,14 @@ export function CheckoutPage() {
 }
 
 function PaymentForm({
+  guest,
   med,
   plan,
   label,
   email,
   offerId,
 }: {
+  guest: boolean;
   med: CheckoutMed;
   plan: Plan["id"];
   label: string;
@@ -55,6 +62,7 @@ function PaymentForm({
   offerId?: string;
 }) {
   const start = useServerFn(startCheckout);
+  const redirect = useCheckoutRedirect();
   const getQuote = useServerFn(getCheckoutQuote);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -100,7 +108,7 @@ function PaymentForm({
           quotedOffer: quote.offerKey,
         },
       });
-      window.location.assign(url);
+      redirect(url);
     } catch (e) {
       clicked.current = false;
       setBusy(false);
@@ -110,20 +118,12 @@ function PaymentForm({
 
   return (
     <FunnelShell pct={90} wide title="Pay for your order">
-      <p className="qsub mb-4 min-h-6" aria-live="polite">
+      <p className="qsub mb-4 min-h-[3.2em] sm:min-h-[1.6em]" aria-live="polite">
         {quote
           ? `${quote.productName} · ${label} · ${orderMoney.format(quote.amountCents / 100)}`
           : email && !error
             ? "Loading checkout amount…"
             : ""}
-      </p>
-      <p className="qsub">
-        Already have an account?{" "}
-        <a
-          href={`/auth?next=${encodeURIComponent(`/checkout/${med}${offerId ? `?offer=${offerId}` : ""}`)}`}
-        >
-          Sign in
-        </a>
       </p>
       {needsAssessment ? (
         <p className="qsub" role="alert">
@@ -135,7 +135,7 @@ function PaymentForm({
       ) : (
         <button
           type="button"
-          className="btn btn-primary"
+          className="btn btn-primary w-full max-w-64"
           disabled={busy || !quote}
           onClick={() => void pay()}
         >
@@ -145,6 +145,16 @@ function PaymentForm({
       {error && !needsAssessment && (
         <p className="qsub" role="alert" style={{ marginTop: 12 }}>
           {error}
+        </p>
+      )}
+      {guest && (
+        <p className="mt-4 text-sm">
+          Already have an account?{" "}
+          <a
+            href={`/auth?next=${encodeURIComponent(`/checkout/${med}${offerId ? `?offer=${offerId}` : ""}`)}`}
+          >
+            Sign in
+          </a>
         </p>
       )}
     </FunnelShell>

@@ -11,7 +11,7 @@ import {
 } from "./beluga-api.server.ts";
 import { hostedBelugaFormLink, matchesBelugaForm } from "./beluga-links.server.ts";
 import {
-  bookingRequirement,
+  requiresSyncVisit,
   bookingStatusForVisit,
   type BookingStatus,
 } from "./beluga-booking.server.ts";
@@ -81,13 +81,13 @@ async function transition(visit: Visit, patch: VisitUpdate): Promise<Visit | nul
   return data;
 }
 
-function result(visit: Visit, formLink: string | null = null) {
+function result(visit: Visit, formLink: string | null = null, readback?: BelugaVisitData) {
   return {
     masterId: visit.master_id,
     status: visit.creation_status,
     formLink: visit.intake_confirmed_at ? null : formLink,
     intakeSubmitted: Boolean(visit.intake_confirmed_at),
-    hasBookingStep: !!visit.booking_requirement,
+    hasBookingStep: bookingStatusForVisit(visit, readback) !== null,
   };
 }
 
@@ -124,7 +124,8 @@ async function recordReadback(visit: Visit, readback: BelugaVisitData) {
   // The POST can finish while the lookup is in flight. Reapply verified
   // evidence to the current row without overwriting a recorded submission.
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (current.intake_confirmed_at || current.creation_status === "failed") return result(current);
+    if (current.intake_confirmed_at || current.creation_status === "failed")
+      return result(current, null, readback);
     const formLink = canOpen ? openFormLink(current) : null;
     const patch: VisitUpdate = {};
     if (current.creation_status === "uncertain") {
@@ -139,25 +140,27 @@ async function recordReadback(visit: Visit, readback: BelugaVisitData) {
       patch.intake_confirmed_at = confirmedAt;
       patch.form_link = null;
     }
-    if (Object.keys(patch).length === 0) return result(current, formLink);
+    if (Object.keys(patch).length === 0) return result(current, formLink, readback);
 
     const saved = await transition(current, patch);
-    if (saved) return result(saved, formLink);
+    if (saved) return result(saved, formLink, readback);
     current = await loadVisit(visit.master_id);
   }
-  return result(current);
+  return result(current, null, readback);
 }
 
 async function attemptCreation(visit: Visit, client: VisitClient, input: IntakeInput) {
   const retry = visit.creation_status === "uncertain";
   const intake = await input();
   const payload = buildBelugaIntake(visit.master_id, intake);
-  // The order snapshot must survive a lost creation response. A state alone
-  // only flags the need to check, never permission to open the calendar.
-  const requirement = bookingRequirement(payload.formObj.state, intake.syncStates);
+  // Save the rule with the claim so a timeout or concurrent read cannot lose it.
+  const syncRequired = requiresSyncVisit(payload.formObj.state, {
+    stage: "initial",
+    visitType: payload.visitType,
+  });
   const claimed = await transition(visit, {
     creation_status: "uncertain",
-    booking_requirement: requirement,
+    booking_requirement: syncRequired ? "required" : null,
     creation_attempted_at: new Date().toISOString(),
     creation_retry_attempted: retry,
     creation_error_code: null,
@@ -165,7 +168,6 @@ async function attemptCreation(visit: Visit, client: VisitClient, input: IntakeI
   if (!claimed) return result(await loadVisit(visit.master_id));
 
   const creation = await client.create(payload);
-  const confirmedBooking = creation.state === "created" && creation.booking === "confirmed";
   const saved = await transition(
     claimed,
     creation.state === "created"
@@ -173,39 +175,16 @@ async function attemptCreation(visit: Visit, client: VisitClient, input: IntakeI
           creation_status: "created",
           beluga_created_at: new Date().toISOString(),
           form_link: creation.formLink,
-          // An unusable link cannot override the paid offer's confirmed requirement.
-          booking_requirement: confirmedBooking
-            ? "required"
-            : (requirement ?? (creation.booking === "invalid" ? "check" : null)),
         }
       : {
           creation_status: creation.state === "rejected" ? "failed" : "uncertain",
           creation_error_code: creation.reason,
-          booking_requirement: creation.state === "rejected" ? null : requirement,
+          booking_requirement: creation.state === "rejected" ? null : claimed.booking_requirement,
         },
   );
   if (saved && creation.state === "created" && creation.formLink)
     return result(saved, creation.formLink);
-  let current = saved ?? (await loadVisit(visit.master_id));
-  // A parallel readback can confirm the visit before the POST returns.
-  // Preserve vendor evidence without reviving a submitted intake.
-  if (
-    !saved &&
-    confirmedBooking &&
-    current.creation_status === "created" &&
-    current.booking_requirement !== "required"
-  ) {
-    const { data, error } = await supabaseAdmin
-      .from("beluga_visits")
-      .update({ booking_requirement: "required" })
-      .eq("master_id", current.master_id)
-      .eq("environment", current.environment)
-      .eq("creation_status", "created")
-      .select(visitFields)
-      .maybeSingle();
-    if (error) throw new Error("Beluga booking requirement could not be saved.");
-    current = data ?? (await loadVisit(visit.master_id));
-  }
+  const current = saved ?? (await loadVisit(visit.master_id));
   if (current.creation_status === "failed" || current.intake_confirmed_at) return result(current);
   const readback = await client.read(visit.master_id);
   return readback ? recordReadback(current, readback) : resultForMissingVisit(current);

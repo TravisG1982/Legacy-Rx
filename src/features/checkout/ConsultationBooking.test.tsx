@@ -14,6 +14,7 @@ function render(bookingStatus: BookingStatus, compact: boolean) {
       compact={compact}
       bookingStatus={bookingStatus}
       onStatus={vi.fn()}
+      onPendingChange={vi.fn()}
     />,
   );
 }
@@ -27,9 +28,18 @@ it.each([false, true])(
   },
 );
 
+it.each([false, true])(
+  "offers a fresh server check for a canceled appointment (compact %s)",
+  (compact) => {
+    const html = render("cancelled", compact);
+    expect(html).toContain("Your appointment was canceled.");
+    expect(html).toContain("Schedule again");
+    expect(html).not.toMatch(/href=|belugahealth|uuid=|test-order|contact support/);
+  },
+);
+
 it.each([
   ["scheduled", "consultation is scheduled"],
-  ["cancelled", "appointment was canceled"],
   ["missing_link", "contact support"],
   ["unverified", "check again shortly"],
 ] as const)("shows %s without allowing another booking", (status, message) => {

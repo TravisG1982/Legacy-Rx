@@ -30,13 +30,18 @@ Assign a stable, opaque UUID under `monthlyOffers` in the server-only `BELUGA_CH
 
 - In Sandbox, configure the UUID with `med: "branded"`, `priceId`, a staging `pharmacyId` and one staging `patientPreference`. Test both an included and an excluded state by narrowing the `states` list.
 - At cutover, a live entry with only `priceId` resolves the [verified TPH Favorite](src/features/catalog/tph-monthly.server.ts). Optional `states` can only narrow the intersection of prescribing and shipping states. Older full live branded entries under `offers` or `monthlyOffers` require explicit states and an exact match to the Favorite.
-- The December 17, 2026 review matched 22 monthly Favorites to TPH by Medicine Id. Both Airtable state lists included all 50 states and DC for every ID. Recheck both lists per ID before activation. Favorites supplies the API quantity, name and days. Airtable lists 30 days for 11 Favorites with 28 days, and uses different device labels for Zepbound KwikPen and Wegovy HD. Confirm these differences and the prepayment selection rule before activation.
+- On December 17, 2026, all 22 first-order entries matched the LegacyRX Favorites fields for Medicine Id, medication, strength, quantity, refills and days. Each has visit type `weightloss` and zero refills. Use TPH pharmacy ID `271328` for these brands. Both Airtable state lists included all 50 states and DC for each ID.
+- Preserve the API parameters from Favorites. All tablets and the Wegovy 0.5 mg injection use 30 days. The other 11 injections use 28 days. Airtable shows 30 days throughout and different device labels for Wegovy HD and Zepbound KwikPen. Review any changes against both sources by Medicine Id before activation. The selection and price when the prescribed dose changes remain a separate checkout decision.
 
 ### Beluga consultation booking
 
-A valid `scheduleLink` returned by Beluga confirms the booking step. For recovery when creation times out, set `syncStates` on the specific server-side offer only for confirmed sync coverage (e.g. `"syncStates": ["WV", "KS"]` for the verified staging sample). This is independent of shipping eligibility. The order snapshot keeps that selection. Omit it for unconfirmed offers. In that case a state alone cannot authorize a calendar. An explicit empty list means the offer is form-only unless Beluga returns a valid booking link.
+Beluga confirmed the booking rules on December 17, 2026. WV, KS and NM require a synchronous consultation for every initial visit. MS and LA require one for initial weight-loss visits. All 22 monthly offers use the initial `weightloss` visit type, so the same five states apply to every strength and brand. Follow-ups are asynchronous in every state. Shipping and prescribing coverage are checked separately.
 
-Before each calendar handoff, the server checks ownership, payment and the current visit. It reconstructs the environment-specific link from the same `masterId` only if no appointment has been received. A cancelled booking requires separate rebooking confirmation from Beluga. No meeting details or booking URLs are stored.
+The server records the requirement before sending the creation request. After a lost response it can recover the calendar for the same open visit. For older `check` records, a matched Visit data response can confirm eligibility using `data.visitType` and `data.formObj.state`. An ambiguous hint alone cannot open the calendar. The legacy `syncStates` field is accepted for compatibility with existing checkout snapshots and has no effect on scheduling. Omit it on new offers.
+
+Before each calendar handoff, the server checks ownership, payment and the current visit. A confirmed open sync visit can use the same `masterId` to schedule after leaving the calendar or after `BOOKING_CANCELLED`. The December 17 WV staging test verified rescheduling, cancellation and a second booking at the same link. A canceled consultation, a closed visit or a pending refund blocks access. No meeting details or booking URLs are stored.
+
+The checkout checks paid orders once per minute while visible and again on tab return. Pending payments and refunds initially refresh every two seconds. A verified customer opening their account claims unowned orders with the same normalized email. Sandbox orders stay out of that list.
 
 ## Local checks
 

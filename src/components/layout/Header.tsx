@@ -1,6 +1,6 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
-import { supabase } from "@/integrations/supabase/client";
+import { useSessionUserId } from "@/features/auth/use-session-user-id";
 import { LogoMark } from "../Brand";
 
 export function TrustBar() {
@@ -18,16 +18,9 @@ export function Header() {
       isLoading && !!resolvedLocation && location.href !== resolvedLocation.href,
   });
   const [open, setOpen] = useState(false);
-  const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  const userId = useSessionUserId();
   const headerRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSignedIn(Boolean(session));
-    });
-    return () => data.subscription.unsubscribe();
-  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -100,10 +93,10 @@ export function Header() {
           <Link to="/blog">Blog</Link>
           <Link to="/contact-us">Contact</Link>
           <Link
-            className={signedIn === null ? "nav-account invisible" : "nav-account"}
-            to={signedIn ? "/account" : "/auth"}
+            className={userId === undefined ? "nav-account invisible" : "nav-account"}
+            to={userId ? "/account" : "/auth"}
           >
-            {signedIn === false ? "Login" : "My account"}
+            {userId === null ? "Login" : "My account"}
           </Link>
         </nav>
       </div>
