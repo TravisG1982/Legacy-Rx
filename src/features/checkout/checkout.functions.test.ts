@@ -671,6 +671,7 @@ it.each([
   { formObj: { intakeResults: [{}] } },
   { formObj: { intakeResults: [], syncVisitMetaData: null } },
   { formObj: { intakeResults: [], syncVisitMetaData: {} } },
+  { formObj: { intakeResults: [], syncVisitMetaData: { triggerEvent: "NO_SHOW" } } },
   { formObj: { intakeResults: null, syncVisitMetaData: { triggerEvent: "BOOKING_CANCELLED" } } },
 ])("withholds the link for incomplete or malformed readback %o", async (data) => {
   mocks.bookingRows.mockResolvedValue({ data: [syncVisit], error: null });

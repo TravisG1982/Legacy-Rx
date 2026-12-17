@@ -4,6 +4,11 @@ import { belugaStateCodes } from "@/features/catalog/beluga-states.ts";
 import type { BelugaCreationErrorCode } from "./beluga-visit-diagnostics";
 import { matchesBelugaBooking, matchesBelugaForm } from "./beluga-links.server.ts";
 import { requiresSyncVisit } from "./beluga-booking.server.ts";
+import {
+  belugaMasterIdSchema,
+  scheduledBookingDate,
+  scheduledBookingEvent,
+} from "./beluga-visit-schemas.ts";
 import type { BelugaEnvironment } from "./beluga-webhook.server.ts";
 
 const nonempty = z.string().trim().min(1);
@@ -34,11 +39,6 @@ export const belugaIntakeSchema = z.object({
 });
 
 export type BelugaIntake = z.input<typeof belugaIntakeSchema>;
-export const belugaMasterIdSchema = z
-  .string()
-  .min(1)
-  .max(200)
-  .regex(/^[A-Za-z0-9_-]+$/);
 
 const createdSchema = z.object({
   status: z.literal(200),
@@ -68,8 +68,8 @@ const readbackSchema = z.object({
     .optional(),
 });
 const scheduledVisit = z.object({
-  triggerEvent: z.enum(["BOOKING_CREATED", "BOOKING_RESCHEDULED"]),
-  scheduledDate: z.string().datetime({ offset: true }),
+  triggerEvent: scheduledBookingEvent,
+  scheduledDate: scheduledBookingDate,
 });
 
 const cancelledVisit = z.object({ triggerEvent: z.literal("BOOKING_CANCELLED") });

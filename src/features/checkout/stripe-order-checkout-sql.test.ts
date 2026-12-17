@@ -107,6 +107,7 @@ beforeAll(async () => {
     "20261217121000_branded_monthly_prices.sql",
     "20261217130000_beluga_intake_recovery.sql",
     "20261217131000_beluga_consultation_booking.sql",
+    "20261217140000_allow_beluga_booking_receipts.sql",
   ]) {
     await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
   }
@@ -935,6 +936,47 @@ it("shows same-mode API intake evidence while leaving reminder eligibility to th
   expect((await receiptCount()).rows).toEqual([{ event: "FORM_SUBMITTED" }]);
   expect((await progress()).rows).toEqual([{ intake_submitted: true, payment_status: "paid" }]);
   expect((await eligibility()).rows).toHaveLength(0);
+});
+
+it("keeps late and repeated booking receipts separate from clinical and financial state", async () => {
+  const order = await paidOrderForReminder("booking-receipts", 30);
+  const masterId = "legacyrx_" + order;
+  await db.query(
+    `insert into beluga_visits
+      (master_id, environment, order_id, creation_status, beluga_created_at, booking_requirement)
+     values ($1, 'live', $2, 'created', now(), 'required')`,
+    [masterId, order],
+  );
+  const overview = async () =>
+    (await db.query("select * from order_fulfillment_overviews where id = $1", [order])).rows[0];
+  const before = await overview();
+  expect(before).toMatchObject({
+    payment_status: "paid",
+    refund_status: null,
+    intake_submitted: false,
+    cancellation_requested: false,
+    consultation_completed: false,
+  });
+  for (const event of [
+    "BOOKING_RESCHEDULED",
+    "BOOKING_CANCELLED",
+    "BOOKING_CREATED",
+    "NO_SHOW",
+    "BOOKING_CANCELLED",
+  ]) {
+    await receiveBeluga("live", { masterId, event });
+    expect(await overview()).toEqual(before);
+  }
+  expect(
+    (await db.query("select booking_requirement from beluga_visits where master_id=$1", [masterId]))
+      .rows,
+  ).toEqual([{ booking_requirement: "required" }]);
+  expect(
+    (await db.query("select 1 from eligible_checkout_intake_reminders where order_id=$1", [order]))
+      .rows,
+  ).toHaveLength(1);
+  await receiveBeluga("live", { masterId, event: "CONSULT_CANCELED" });
+  expect(await overview()).toMatchObject({ cancellation_requested: true });
 });
 
 it("reports a same-mode cancellation request without reclassifying the order or its payment", async () => {
