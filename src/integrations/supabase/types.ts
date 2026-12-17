@@ -8,6 +8,30 @@ export type Database = {
   };
   public: {
     Tables: {
+      branded_monthly_prices: {
+        Row: {
+          id: string;
+          product: string;
+          strength: string;
+          amount_cents: number;
+          version: number;
+        };
+        Insert: {
+          id: string;
+          product: string;
+          strength: string;
+          amount_cents: number;
+          version?: number;
+        };
+        Update: {
+          id?: string;
+          product?: string;
+          strength?: string;
+          amount_cents?: number;
+          version?: number;
+        };
+        Relationships: [];
+      };
       sandbox_beluga_cancellations: {
         Row: { order_id: string; master_id: string; outcome: string; requested_at: string };
         Insert: { order_id: string; master_id: string; outcome?: string; requested_at?: string };
@@ -61,6 +85,7 @@ export type Database = {
           refund_requested_at: string | null;
           refund_id: string | null;
           refund_status: "pending" | "succeeded" | "failed" | null;
+          checkout_offer: Json | null;
         };
         Insert: {
           order_id: string;
@@ -756,8 +781,50 @@ export type Database = {
         };
         Relationships: [];
       };
+      order_fulfillment_overviews: {
+        Row: Database["public"]["Views"]["order_overviews"]["Row"] & {
+          fulfillment_status: string | null;
+          pharmacy_orders: Json;
+          tracking_statuses: string[];
+        };
+        Relationships: [];
+      };
     };
     Functions: {
+      export_stripe_order_references: {
+        Args: { p_from: string; p_through: string };
+        Returns: Json;
+      };
+      update_branded_monthly_price: {
+        Args: {
+          p_actor_id: string;
+          p_id: string;
+          p_expected_version: number;
+          p_amount_cents: number;
+        };
+        Returns: Database["public"]["Tables"]["branded_monthly_prices"]["Row"];
+      };
+      reserve_branded_stripe_checkout: {
+        Args: {
+          p_user_id: string | null;
+          p_email: string;
+          p_mode: string;
+          p_account_id: string;
+          p_checkout_key: string;
+          p_med: string;
+          p_price_id: string;
+          p_expected_amount_cents: number;
+          p_result_url: string;
+          p_offer: Json;
+        };
+        Returns: string;
+      };
+      reserve_legacy_stripe_checkout: {
+        Args: Database["public"]["Functions"]["reserve_stripe_order_checkout"]["Args"] & {
+          p_offer: Json;
+        };
+        Returns: string;
+      };
       claim_checkout_email: {
         Args: { p_mode: "test" | "live"; p_order_id?: string };
         Returns: {

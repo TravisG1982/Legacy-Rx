@@ -7,7 +7,7 @@ export async function loadAccountOrders(userId: string) {
   // Escape ILIKE wildcards so verified addresses containing underscores are matched literally.
   const emailPattern = email.replace(/[\\%_]/g, "\\$&");
   const { data, error } = await supabaseAdmin
-    .from("order_overviews")
+    .from("order_fulfillment_overviews")
     .select(
       `id,environment,order_number,product_name,total,status,created_at,email,full_refund_requested,${orderProgressColumns}`,
     )

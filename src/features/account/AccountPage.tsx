@@ -1,25 +1,38 @@
 import { getRouteApi, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
-import { getMyOrderReceipt } from "./account.functions";
+import { getMyOrderReceipt, getMyOrders } from "./account.functions";
 import { AccountOrdersPanel } from "./AccountOrdersPanel";
 import { ClinicalProgress, PaymentProgress } from "@/features/orders/OrderProgress";
+import { FulfillmentProgress } from "@/features/orders/FulfillmentProgress";
 import { orderMoney } from "@/features/orders/order-progress";
 import { orderStatusMessage } from "@/features/orders/order-status";
+import { useVisibleOrderRefresh } from "@/features/orders/use-visible-order-refresh";
 
 const ordersRoute = getRouteApi("/_authenticated/account/");
+const accountRoute = getRouteApi("/_authenticated/account");
+type AccountOrdersData = Awaited<ReturnType<typeof getMyOrders>>["orders"] | null;
 
 export function AccountPage() {
-  const orders = ordersRoute.useLoaderData();
+  const initial = ordersRoute.useLoaderData();
+  const { verifiedUserId } = accountRoute.useLoaderData();
+  return <AccountOrders key={verifiedUserId} initial={initial} userId={verifiedUserId} />;
+}
 
-  const fmt = (d?: string | null) =>
-    d
-      ? new Date(d).toLocaleDateString(undefined, {
-          month: "long",
-          day: "numeric",
-          year: "numeric",
-        })
-      : "—";
+function AccountOrders({ initial, userId }: { initial: AccountOrdersData; userId: string | null }) {
+  const readOrders = useServerFn(getMyOrders);
+  const [refresh, setRefresh] = useState<{ initial: typeof initial; orders: typeof initial }>();
+  const orders = refresh && refresh.initial === initial ? refresh.orders : initial;
+
+  useVisibleOrderRefresh(async () => {
+    if (!userId) return;
+    try {
+      const result = await readOrders();
+      setRefresh({ initial, orders: result.userId === userId ? result.orders : null });
+    } catch {
+      // Keep the last confirmed orders during a temporary connection error.
+    }
+  });
 
   return (
     <AccountOrdersPanel>
@@ -41,7 +54,7 @@ export function AccountPage() {
           <div>
             <div style={{ fontWeight: 600 }}>{o.product_name}</div>
             <div className="lx-muted" style={{ fontSize: ".8rem" }}>
-              #{o.order_number} · {fmt(o.created_at)}
+              #{o.order_number} · {accountOrderDate.format(new Date(o.created_at))}
             </div>
           </div>
           <div className="account-order-summary">
@@ -49,6 +62,7 @@ export function AccountPage() {
             <div className="lx-muted" style={{ fontSize: ".85rem" }}>
               <PaymentProgress order={o} fallback={orderStatusMessage(o.status)} />
               <ClinicalProgress order={o} />
+              <FulfillmentProgress order={o} />
             </div>
             {o.receiptOrderId && (
               <OrderReceiptButton orderId={o.receiptOrderId} orderNumber={o.order_number} />
@@ -68,6 +82,12 @@ export function AccountPage() {
     </AccountOrdersPanel>
   );
 }
+
+const accountOrderDate = new Intl.DateTimeFormat(undefined, {
+  month: "long",
+  day: "numeric",
+  year: "numeric",
+});
 
 function OrderReceiptButton({ orderId, orderNumber }: { orderId: string; orderNumber: string }) {
   const getReceipt = useServerFn(getMyOrderReceipt);

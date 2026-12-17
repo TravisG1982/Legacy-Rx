@@ -4,19 +4,28 @@ import { useEffect, useRef, useState } from "react";
 import { FunnelLoading, FunnelShell } from "@/components/layout/FunnelShell";
 import { supabase } from "@/integrations/supabase/client";
 import { getCheckoutAccessMode, getCheckoutMode } from "@/features/checkout/checkout.functions";
+import { checkoutOfferSearch } from "@/features/checkout/checkout-offer";
 import { createFuseCheckout } from "@/integrations/fusehealth/fuse-checkout.functions";
 import { readFunnel } from "@/features/assessment/funnel-store";
 import { leadSessionId } from "@/features/leads/lead-capture";
 import { MEDS, hasFuseProgram, isMedKey, type MedKey } from "@/features/catalog/legacyrx-data";
 
 export const Route = createFileRoute("/start/$med")({
+  validateSearch: (search) => checkoutOfferSearch.parse(search),
   staticData: { layout: "funnel" },
   head: () => ({
     meta: [
       { title: "Start Your Visit - LegacyRX" },
-      { name: "description", content: "Complete your secure health questionnaire and payment with LegacyRX's licensed partner." },
+      {
+        name: "description",
+        content:
+          "Complete your secure health questionnaire and payment with LegacyRX's licensed partner.",
+      },
       { property: "og:title", content: "Start Your Visit - LegacyRX" },
-      { property: "og:description", content: "Secure health questionnaire and payment for your LegacyRX treatment." },
+      {
+        property: "og:description",
+        content: "Secure health questionnaire and payment for your LegacyRX treatment.",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary" },
       { name: "robots", content: "noindex" },
@@ -27,6 +36,7 @@ export const Route = createFileRoute("/start/$med")({
 
 function StartVisitPage() {
   const { med } = Route.useParams();
+  const { offer: offerId } = Route.useSearch();
   const navigate = useNavigate();
   const start = useServerFn(createFuseCheckout);
   const checkoutMode = useServerFn(getCheckoutMode);
@@ -50,33 +60,56 @@ function StartVisitPage() {
     }
     const email = contact.email;
     async function openCheckout(medication: MedKey) {
-      const plan = MEDS[medication].plans.find((option) => option.id === funnel.plan)?.id ?? MEDS[medication].plans[0]!.id;
-      const { mode, available } = await checkoutMode({ data: { med: medication, plan } });
+      const plan = offerId
+        ? "1"
+        : (MEDS[medication].plans.find((option) => option.id === funnel.plan)?.id ??
+          MEDS[medication].plans[0]!.id);
+      const { mode, available } = await checkoutMode({ data: { med: medication, plan, offerId } });
       let sandbox = false;
       if (mode === "test") {
         const { data } = await supabase.auth.getSession();
-        sandbox = Boolean(data.session) && await checkoutAccess().catch(() => null) === "test";
+        sandbox = Boolean(data.session) && (await checkoutAccess().catch(() => null)) === "test";
       }
       if (sandbox && !available) {
-        setError("Checkout is unavailable for this treatment option. Please select a different plan.");
+        setError(
+          "Checkout is unavailable for this treatment option. Please select a different plan.",
+        );
         return;
       }
       if (available && (mode === "live" || sandbox)) {
-        await navigate({ to: "/checkout/$med", params: { med: medication }, replace: true });
+        await navigate({
+          to: "/checkout/$med",
+          params: { med: medication },
+          search: { offer: offerId },
+          replace: true,
+        });
         return;
       }
-      if (!hasFuseProgram(medication)) {
+      if (offerId || !hasFuseProgram(medication)) {
         setError("This treatment isn't available online yet.");
         return;
       }
       const qs = new URLSearchParams(window.location.search);
       const utm: Record<string, string> = {};
-      for (const k of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "gclid", "fbclid"]) {
+      for (const k of [
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_content",
+        "gclid",
+        "fbclid",
+      ]) {
         const v = qs.get(k) ?? sessionStorage.getItem(k);
         if (v) utm[k] = v;
       }
       const { embedUrl } = await start({
-        data: { ...contact, med: medication, email, leadSessionId: leadSessionId() ?? undefined, utm },
+        data: {
+          ...contact,
+          med: medication,
+          email,
+          leadSessionId: leadSessionId() ?? undefined,
+          utm,
+        },
       });
       setEmbedUrl(embedUrl);
       window.location.assign(embedUrl);
@@ -84,7 +117,7 @@ function StartVisitPage() {
     void openCheckout(med).catch(() => {
       setError("We couldn't open checkout. Please refresh the page or try again in a minute.");
     });
-  }, [med, start, checkoutMode, checkoutAccess, navigate]);
+  }, [med, offerId, start, checkoutMode, checkoutAccess, navigate]);
 
   useEffect(() => {
     if (!embedUrl) return;
@@ -98,17 +131,22 @@ function StartVisitPage() {
     return () => window.removeEventListener("message", onMsg);
   }, [embedUrl, navigate]);
 
-  const name = isMedKey(med) ? MEDS[med].co : "your treatment";
+  const name = !offerId && isMedKey(med) ? MEDS[med].co : "Your treatment";
 
   return (
     <FunnelShell pct={90} wide title="Start your visit">
       <p className="qsub" style={{ marginBottom: 16 }}>
-        {name}: answer a few health questions and complete payment securely. A licensed provider usually reviews within 1 day. Not everyone qualifies.
+        {name}: answer a few health questions and complete payment securely. A licensed provider
+        usually reviews within 1 day. Not everyone qualifies.
       </p>
       <div className="min-h-28">
         {error ? (
           <p className="qsub" role="alert">
-            {error} <Link to="/qualify">Start assessment</Link>.
+            {error}{" "}
+            <Link to="/qualify" search={isMedKey(med) ? { med, offer: offerId } : {}}>
+              Start assessment
+            </Link>
+            .
           </p>
         ) : embedUrl ? (
           <p className="qsub text-center">

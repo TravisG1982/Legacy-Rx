@@ -110,8 +110,10 @@ export async function validateAdminInput<T>(
   }
 }
 
+export class AdminAccessDenied extends Error {}
+
 export async function requireAdminAccess(
-  permission: AdminPermission | "manage_staff",
+  permission: AdminPermission | "manage_staff" | "manage_pricing",
   action: string,
   objectType: string,
   objectId: string | null = null,
@@ -119,7 +121,7 @@ export async function requireAdminAccess(
   const status = await adminStatus();
   if (status.state !== "ready" || !status.userId || !hasAdminPermission(status, permission)) {
     await auditAdminAction(status.userId ?? null, action, objectType, objectId, "denied");
-    throw new Error(
+    throw new AdminAccessDenied(
       "Admin access requires an assigned role, permission, and verified TOTP factor.",
     );
   }

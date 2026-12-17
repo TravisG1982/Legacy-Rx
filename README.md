@@ -20,6 +20,10 @@ Keep server-only modules in `*.server.ts` and TanStack server functions in `*.fu
 - Use [`.env.example`](.env.example) for the current configuration. Stripe derives its mode from `STRIPE_SECRET_KEY`. Configure `STRIPE_WEBHOOK_SECRET` for `/api/public/webhooks/stripe` in that same mode and set `STRIPE_RETURN_ORIGIN` to the exact application origin.
 - For QA, use a Stripe Sandbox key, the verified `STRIPE_TEST_ALLOWED_EMAIL`, the Beluga staging credential and a test catalog and receiver. Run Sandbox cancellations and refunds under **Admin → Orders → Stripe Sandbox orders** with MFA and refund permission.
 - Verify the live Stripe connection, Beluga production credential, live catalog and live receiver together in a controlled release environment. Deploy that configuration publicly only at the approved cutover. Available live offers switch to Stripe when this configuration is active.
+- Enable catalog offers with a branded `priceId` after deploying the application that supports them. Restore the earlier catalog configuration before rolling back to an application version from before branded pricing.
+- Use an opaque UUID under `monthlyOffers` for each explicitly selected monthly offer. Pass it as `?offer=<uuid>` on the start or checkout route. An assessment started from the selected offer returns to the same offer. Every live offer with a branded `priceId` requires a verified nonempty `states` list, including entries under `offers` keyed by medication and plan.
+- Before replacing a configured med and plan, review paid orders that still need an intake. Keep their verified previous pharmacy and patient preference under `previousOffers` in the same-mode checkout catalog and verify that an older paid order can continue.
+- See [day-one Stripe reconciliation](STRIPE_RECONCILIATION.md) for the order references export and the Stripe report columns used for accounting.
 
 ## Local checks
 

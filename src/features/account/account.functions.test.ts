@@ -163,7 +163,7 @@ describe("account route data (synthetic)", () => {
       "LRX-1",
       "LRX-3",
     ]);
-    expect(mocks.tables).toEqual(["order_overviews"]);
+    expect(mocks.tables).toEqual(["order_fulfillment_overviews"]);
     expect(mocks.verifiedAccountEmail).toHaveBeenCalledWith("user-1");
     expect(mocks.setResponseHeader).toHaveBeenCalledWith("Cache-Control", "no-store");
   });
@@ -193,7 +193,7 @@ describe("account data (synthetic)", () => {
         },
       ],
     });
-    expect(mocks.tables).toEqual(["order_overviews", "admin_roles"]);
+    expect(mocks.tables).toEqual(["order_fulfillment_overviews", "admin_roles"]);
     expect(mocks.columns).toContain("consultation_completed");
     expect(mocks.columns).not.toMatch(/fuzerx|stripe|payload|master_id/);
   });

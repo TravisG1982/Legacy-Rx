@@ -1,9 +1,18 @@
 import { createMiddleware, createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { MED_KEYS, isMedKey } from "@/features/catalog/legacyrx-data";
+import { MEDS, MED_KEYS, isMedKey } from "@/features/catalog/legacyrx-data";
+import { brandedMonthlyPriceCents, stripePriceCents } from "@/features/catalog/branded-pricing";
+import { checkoutOfferId } from "./checkout-offer";
 
 const orderInput = z.object({ orderId: z.string().uuid() });
-const checkoutInput = z.object({ med: z.enum(MED_KEYS), plan: z.enum(["1", "3", "6", "12"]) });
+const checkoutInput = z.object({
+  med: z.enum(MED_KEYS),
+  plan: z.enum(["1", "3", "6", "12"]),
+  offerId: checkoutOfferId.optional(),
+});
+const customerCheckout = checkoutInput.extend({
+  email: z.string().trim().email().max(255).toLowerCase(),
+});
 
 const checkoutAccess = createMiddleware({ type: "function" }).server(async ({ next }) => {
   const { getRequest, setResponseHeader } = await import("@tanstack/react-start/server");
@@ -39,37 +48,111 @@ export const getCheckoutMode = createServerFn({ method: "POST" })
     const { stripeCheckoutMode } = await import("./stripe-checkout-config.server");
     const { belugaCheckoutOffer } = await import("./beluga-checkout.server");
     const mode = stripeCheckoutMode();
-    return {
-      mode,
-      available: mode !== null && belugaCheckoutOffer(mode, data.med, data.plan) !== null,
-    };
+    const offer = mode && belugaCheckoutOffer(mode, data.med, data.plan, data.offerId);
+    if (!offer) return { mode, available: false };
+    if (!offer.priceId) return { mode, available: true };
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: price, error } = await supabaseAdmin
+      .from("branded_monthly_prices")
+      .select("id")
+      .eq("id", offer.priceId)
+      .maybeSingle();
+    if (error) throw new Error("Could not check checkout availability.");
+    return { mode, available: Boolean(price) };
   });
 
 export const getCheckoutAccessMode = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
   .handler(({ context }) => context.mode);
 
+export const getCheckoutQuote = createServerFn({ method: "POST" })
+  .middleware([checkoutAccess])
+  .validator(customerCheckout)
+  .handler(async ({ data, context }) => {
+    const { belugaCheckoutOffer, brandedProviderOffer, validateCheckoutIntake } =
+      await import("./beluga-checkout.server");
+    const { readBrandedCheckoutQuote } = await import("./stripe-order-checkout.server");
+    if (context.viewer && context.viewer.email !== data.email) {
+      throw new Error("Use the same email for your assessment and account.");
+    }
+    const offer = belugaCheckoutOffer(context.mode, data.med, data.plan, data.offerId);
+    if (!offer) throw new Error("This plan is unavailable.");
+    if (offer.priceId) {
+      await validateCheckoutIntake(context.mode, data.med, data.plan, data.email, offer);
+      return readBrandedCheckoutQuote({
+        med: data.med,
+        email: data.email,
+        mode: context.mode,
+        offer: brandedProviderOffer.parse(offer),
+        userId: context.viewer?.id ?? null,
+      });
+    }
+    const product = MEDS[data.med];
+    const plan = product.plans.find(({ id }) => id === data.plan);
+    if (!plan) throw new Error("This plan is unavailable.");
+    return { amountCents: Math.round(plan.total * 100), productName: product.name, offerKey: null };
+  });
+
 export const startCheckout = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
-  .validator(checkoutInput.extend({ email: z.string().trim().email().max(255).toLowerCase() }))
+  .validator(
+    customerCheckout.extend({
+      quotedAmount: stripePriceCents.optional(),
+      quotedOffer: z
+        .string()
+        .regex(/^[a-f0-9]{64}$/)
+        .nullable()
+        .optional(),
+    }),
+  )
   .handler(async ({ data, context }) => {
     const { activeStripeCheckout } = await import("./stripe-checkout-config.server");
-    const { startStripeOrderCheckout } = await import("./stripe-order-checkout.server");
-    const { AssessmentRequired, belugaCheckoutIntake } = await import("./beluga-checkout.server");
+    const { CheckoutQuoteChanged, startStripeOrderCheckout } =
+      await import("./stripe-order-checkout.server");
+    const {
+      AssessmentRequired,
+      belugaCheckoutOffer,
+      brandedOfferKey,
+      brandedProviderOffer,
+      OfferUnavailableInState,
+      providerOffer,
+      validateCheckoutIntake,
+    } = await import("./beluga-checkout.server");
     if (context.viewer && context.viewer.email !== data.email) {
       throw new Error("Use the same email for your assessment and account.");
     }
     try {
-      await belugaCheckoutIntake(context.mode, data.med, data.plan, data.email);
+      const { med, plan, email, offerId, quotedAmount, quotedOffer } = data;
+      const offer = belugaCheckoutOffer(context.mode, med, plan, offerId);
+      if (!offer) throw new Error("This plan is unavailable.");
+      const brandedOffer = offer.priceId ? brandedProviderOffer.parse(offer) : null;
+      if ((quotedOffer ?? null) !== (brandedOffer ? brandedOfferKey(brandedOffer) : null)) {
+        throw new CheckoutQuoteChanged();
+      }
+      await validateCheckoutIntake(context.mode, med, plan, email, offer);
+      const branded = brandedOffer
+        ? { offer: brandedOffer, expectedAmount: brandedMonthlyPriceCents.parse(quotedAmount) }
+        : undefined;
       return {
         url: await startStripeOrderCheckout(await activeStripeCheckout(context.mode), {
-          ...data,
+          med,
+          plan,
+          email,
+          branded,
+          legacyOffer: branded ? undefined : providerOffer.parse(offer),
+          quotedAmount,
           userId: context.viewer?.id ?? null,
           resultPath: "/checkout/result",
         }),
       };
     } catch (error) {
-      if (error instanceof AssessmentRequired) throw error;
+      if (error instanceof AssessmentRequired || error instanceof OfferUnavailableInState)
+        throw error;
+      if (error instanceof CheckoutQuoteChanged) {
+        throw new Error(
+          "Your checkout offer changed. Refresh this page to review it before paying.",
+        );
+      }
       throw new Error("Could not open checkout. Please try again.");
     }
   });
@@ -133,7 +216,12 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { loadCheckoutForViewer, loadStripeCheckoutProgress } =
       await import("./stripe-order-checkout.server");
-    const { AssessmentRequired, belugaCheckoutIntake } = await import("./beluga-checkout.server");
+    const {
+      AssessmentRequired,
+      BrandedOrderReviewRequired,
+      belugaCheckoutIntake,
+      checkoutOfferSnapshot,
+    } = await import("./beluga-checkout.server");
     const { continueBelugaOrderVisit } = await import("@/integrations/beluga/beluga-visits.server");
     const { mode, viewer } = context;
     const payment = await loadCheckoutForViewer(data.orderId, mode, viewer);
@@ -157,7 +245,15 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
         return { state: "review" as const };
       }
       const visit = await continueBelugaOrderVisit(payment.order_id, mode, () =>
-        belugaCheckoutIntake(mode, medication, plan, email),
+        belugaCheckoutIntake(
+          mode,
+          medication,
+          plan,
+          email,
+          payment.checkout_offer == null
+            ? undefined
+            : checkoutOfferSnapshot.parse(payment.checkout_offer),
+        ),
       );
       if (visit.status === "created" && visit.formLink)
         return { state: "ready" as const, url: visit.formLink };
@@ -168,6 +264,7 @@ export const openCheckoutIntake = createServerFn({ method: "POST" })
       if (error instanceof AssessmentRequired) {
         return { state: "assessment_required" as const, med: medication };
       }
+      if (error instanceof BrandedOrderReviewRequired) return { state: "review" as const };
       throw new Error("Could not open the medical form. Please check this same order again.");
     }
   });

@@ -42,12 +42,18 @@ export function AdminOrderSummary({
     ? ([
         ["Orders", summary.orders],
         ["Stripe paid orders", summary.stripePaid],
+        ["Stripe unpaid orders", summary.stripeUnpaid],
         ["Stripe awaiting payment", summary.stripeAwaitingPayment],
         ["Paid, intake unconfirmed", summary.intakeUnconfirmed],
         ["Submitted, consultation outcome unconfirmed", summary.intakesAwaitingOutcome],
         ["Approved consultations", summary.approved],
         ["Referred consultations", summary.referred],
         ["Canceled orders", summary.canceled],
+        ["Awaiting fulfillment", summary.awaitingFulfillment],
+        ["In fulfillment", summary.inFulfillment],
+        ["Shipped", summary.shipped],
+        ["Delivered", summary.delivered],
+        ["Delivery issue", summary.deliveryFailed],
       ] as const)
     : [];
   const financials = summary
@@ -136,9 +142,6 @@ export function AdminOrderSummary({
               </div>
             ))}
           </dl>
-          <p className="mt-3 text-sm lx-muted">
-            Beluga pharmacy fulfillment and shipping metrics are unavailable.
-          </p>
           <h3 className="mt-4 font-semibold">Stripe live activity</h3>
           <p className="text-sm lx-muted">
             Sales and refunds are counted on the day confirmation is recorded.

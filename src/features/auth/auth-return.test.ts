@@ -58,14 +58,15 @@ describe("Supabase Auth return route", () => {
     prepareAuthReturn("?code=synthetic-email-code", "", otherDevice);
     expect(consumeAuthReturn(otherDevice)).toBe("/account");
   });
-  it.each(["/checkout/sema", "/checkout/result?order=08c023a5-852b-4f22-b42e-fa5f19f081ec"])(
-    "returns to the same checkout after authentication at %s",
-    (route) => {
-      const tab = storage();
-      prepareAuthReturn(`?next=${encodeURIComponent(route)}`, "", tab);
-      expect(consumeAuthReturn(tab)).toBe(route);
-    },
-  );
+  it.each([
+    "/checkout/sema",
+    "/checkout/sema?offer=8b0d8fd1-872b-42bf-ae98-c63557693243",
+    "/checkout/result?order=08c023a5-852b-4f22-b42e-fa5f19f081ec",
+  ])("returns to the same checkout after authentication at %s", (route) => {
+    const tab = storage();
+    prepareAuthReturn(`?next=${encodeURIComponent(route)}`, "", tab);
+    expect(consumeAuthReturn(tab)).toBe(route);
+  });
   it("drops an abandoned intent on an ordinary repeat visit to /auth", () => {
     const tab = storage();
     prepareAuthReturn("?next=%2Fadmin", "", tab);
