@@ -1,3 +1,4 @@
+import { monthlyPlans, type PlanId } from "./monthly-plans";
 import type { BelugaIntake } from "@/integrations/beluga/beluga-api.server";
 
 type Preference = BelugaIntake["patientPreference"][number];
@@ -112,11 +113,7 @@ const monthly = new Map([
   ["foundayo-tablet-17.2", favorite(foundayo, "17.2 MG", "30", "30", "UOfrTahAU50TkSxRfsTdIMUW9ZOVdH1J", nationwide)],
 ]);
 
-const medicineIds = new Set(Array.from(monthly.values(), ({ preference }) => preference.medId));
-
-export function usesTphMedicine(preferences: Preference[]) {
-  return preferences.some(({ medId }) => medicineIds.has(medId));
-}
+export const tphMonthlyPriceIds = [...monthly.keys()];
 
 export function tphMonthlyOffer(priceId: string, allowed?: string[]) {
   const item = monthly.get(priceId);
@@ -129,4 +126,24 @@ export function tphMonthlyOffer(priceId: string, allowed?: string[]) {
     patientPreference: [{ ...item.preference }],
     states,
   };
+}
+
+// One initial offer per plan. A change of strength requires its own offer ID.
+// The other strengths stay in Favorites and in the editable price table.
+const initial: Record<PlanId, { strength: string; offerId: string }> = {
+  "wegovy-injection": { strength: "0.25", offerId: "b05d32f4-e3ad-45f2-afbc-6b2a7082c3b7" },
+  "wegovy-tablet": { strength: "1.5", offerId: "59625fd5-e824-4135-8260-f364aa0b3767" },
+  "zepbound-injection": { strength: "2.5", offerId: "58df95a6-dce4-48c2-9e28-e5567779a3be" },
+  "foundayo-tablet": { strength: "0.8", offerId: "eedb2990-537a-4094-8cd9-a5ccab5690f0" },
+};
+
+export const initialOffers = monthlyPlans.map(({ id: product }) => {
+  const { strength, offerId } = initial[product];
+  const favorite = tphMonthlyOffer(product + "-" + strength);
+  if (!favorite) throw new Error("Initial offer has no verified TPH coverage.");
+  return { product, offerId, ...favorite };
+});
+
+export function initialOffer(offerId: string | undefined) {
+  return initialOffers.find((offer) => offer.offerId === offerId);
 }

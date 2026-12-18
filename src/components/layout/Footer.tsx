@@ -1,3 +1,4 @@
+import { PricingLink } from "./PricingLink";
 import { Link } from "@tanstack/react-router";
 import { TrustBadges } from "@/components/TrustBadges";
 import creamLogo from "@/assets/legacyrx-cream.webp";
@@ -49,16 +50,10 @@ export function Footer() {
                 <Link to="/how-it-works">How It Works</Link>
               </li>
               <li>
-                <Link to="/medications">Medications</Link>
+                <Link to="/medications">Weight Loss</Link>
               </li>
               <li>
-                <Link to="/mens-health">Testosterone (TRT)</Link>
-              </li>
-              <li>
-                <Link to="/anti-aging">Anti-Aging</Link>
-              </li>
-              <li>
-                <Link to="/sexual-health">Sexual Health</Link>
+                <PricingLink />
               </li>
               <li>
                 <Link to="/faq">FAQ</Link>
@@ -119,16 +114,10 @@ export function Footer() {
         <div className="foot-legal">
           <p>
             LegacyRX is a technology and pharmacy-fulfillment platform connecting U.S. adults 18+
-            with independent licensed providers and U.S.-based, state-licensed compounding
-            pharmacies. LegacyRX is not a medical practice or pharmacy and does not practice
-            medicine or provide medical advice. All clinical decisions are made independently by
-            licensed providers. Not everyone qualifies for a prescription.
-          </p>
-          <p>
-            Compounded semaglutide (with B12) and compounded tirzepatide (with glycine) are{" "}
-            <strong>not FDA-approved</strong> and are not the same as any brand-name product. The
-            FDA does not evaluate compounded medications for safety, effectiveness, or quality. Read
-            full <Link to="/important-safety-information">Important Safety Information</Link>.
+            with independent licensed providers and U.S.-based, state-licensed pharmacies. LegacyRX
+            is not a medical practice or pharmacy and does not practice medicine or provide medical
+            advice. All clinical decisions are made independently by licensed providers. Not
+            everyone qualifies for a prescription.
           </p>
           <p>© 2026 LegacyRX LLC. All rights reserved.</p>
         </div>

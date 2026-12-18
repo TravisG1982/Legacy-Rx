@@ -2,7 +2,6 @@ import { createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router"
 import { canViewAdminSection } from "@/features/admin/admin-navigation";
 import { adminSectionPending } from "@/features/admin/admin-pending-options";
 import { adminListPricing } from "@/features/catalog/pricing.functions";
-import type { AdminPricingRow } from "@/features/catalog/pricing-types";
 import { BrandedPricingTable } from "@/features/catalog/BrandedPricingTable";
 import { hasAdminPermission } from "@/features/admin/admin-policy";
 
@@ -27,10 +26,6 @@ export const Route = createFileRoute("/admin/pricing")({
   component: PricingPage,
 });
 
-function money(n: number) {
-  return `$${n.toFixed(2)}`;
-}
-
 function PricingPage() {
   const pricing = Route.useLoaderData();
   const admin = adminRoute.useLoaderData();
@@ -48,7 +43,7 @@ function PricingDashboard({
   canEdit: boolean;
 }) {
   const router = useRouter();
-  const { monthly, rows, error } = pricing;
+  const { monthly, error } = pricing;
   return (
     <div style={{ padding: "28px 18px", maxWidth: 1080, margin: "0 auto" }}>
       <div
@@ -87,47 +82,6 @@ function PricingDashboard({
       )}
 
       <BrandedPricingTable prices={monthly} editable={canEdit} />
-      {rows.length > 0 && <FusePricingTable rows={rows} />}
     </div>
-  );
-}
-
-function FusePricingTable({ rows }: { rows: AdminPricingRow[] }) {
-  return (
-    <section className="mt-6" aria-labelledby="fuse-prices">
-      <h2 id="fuse-prices" className="mb-2 text-lg font-semibold">
-        FuseHealth display prices
-      </h2>
-      <div style={{ overflowX: "auto" }}>
-        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: ".9rem" }}>
-          <thead>
-            <tr style={{ textAlign: "left", background: "var(--cream-warm, #f7f3ee)" }}>
-              {["Product ID", "Product Name", "SKU", "Current Price"].map((h) => (
-                <th key={h} scope="col" style={{ padding: "10px 12px", whiteSpace: "nowrap" }}>
-                  {h}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.productId} style={{ borderTop: "1px solid #e7e1d9" }}>
-                <th
-                  scope="row"
-                  style={{ padding: "10px 12px", fontWeight: 700, textAlign: "left" }}
-                >
-                  {row.productId}
-                </th>
-                <td style={{ padding: "10px 12px", minWidth: 260 }}>{row.name || "-"}</td>
-                <td style={{ padding: "10px 12px", whiteSpace: "nowrap" }}>{row.sku || "-"}</td>
-                <td style={{ padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap" }}>
-                  {row.price === null ? "Unavailable" : money(row.price)}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </section>
   );
 }

@@ -1,0 +1,123 @@
+.monthly-catalog {
+  scroll-margin-top: 70px;
+  background: var(--cream-card);
+}
+.monthly-catalog header {
+  text-align: center;
+}
+.monthly-catalog .lead {
+  max-width: 44rem;
+}
+.monthly-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 32px;
+}
+.monthly-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--cream);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px;
+  color: var(--ink);
+}
+.monthly-card h3 {
+  margin: 18px 0 4px;
+  font-size: 1.45rem;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.monthly-card h3 span {
+  font: 600 0.78rem/1.4 var(--body);
+  padding: 3px 9px;
+  border-radius: 12px;
+  color: var(--burgundy-deep);
+  background: var(--cream-warm);
+}
+.monthly-card p,
+.monthly-inclusions p {
+  font-size: 0.92rem;
+  margin: 0;
+  color: var(--muted);
+}
+.monthly-card > p {
+  min-height: 3.2em;
+}
+.plan-art {
+  width: 100%;
+  height: 126px;
+  background: color-mix(in srgb, currentColor 7%, white);
+  color: var(--burgundy);
+  border-radius: 12px;
+}
+.plan-art > g {
+  filter: drop-shadow(0 6px 5px rgb(26 10 10 / 0.14));
+}
+[data-plan="wegovy-injection"] .plan-art {
+  color: #28618b;
+}
+[data-plan="wegovy-tablet"] .plan-art {
+  color: #13726c;
+}
+[data-plan="zepbound-injection"] .plan-art {
+  color: #645295;
+}
+.monthly-price {
+  flex: 1;
+  min-height: calc(4rem + 2px);
+}
+.monthly-card .monthly-price {
+  margin: 16px 0;
+}
+.monthly-label,
+.monthly-rates > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--ink);
+  font-size: 0.91rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 2rem;
+}
+.monthly-label {
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-weight: 600;
+  border-bottom: 1px solid var(--line);
+}
+.monthly-rates dd {
+  font-weight: 600;
+}
+.monthly-inclusions {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  text-align: left;
+  margin-top: 24px;
+}
+.monthly-inclusions svg {
+  flex-shrink: 0;
+  margin-top: 3px;
+  color: var(--burgundy);
+}
+.monthly-inclusions h3 {
+  font-size: 1.15rem;
+  margin: 0 0 4px;
+}
+@media (max-width: 1040px) {
+  .monthly-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 560px) {
+  .monthly-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .monthly-card > p {
+    min-height: auto;
+  }
+}

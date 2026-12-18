@@ -1,96 +1,49 @@
 import { createMiddleware, createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { checkoutMed, isCheckoutMed } from "@/features/catalog/checkout-med";
+import { isCheckoutMed } from "@/features/catalog/checkout-med";
 import { checkoutReview } from "./refund-policy";
 import type { VisitReconciliation } from "@/integrations/beluga/beluga-visits.server";
 import { checkoutOfferId } from "./checkout-offer";
 import type { StripeCheckoutProgress } from "./stripe-order-checkout.server";
 
 const orderInput = z.object({ orderId: z.string().uuid() });
-const checkoutInput = z.object({
-  med: checkoutMed,
-  plan: z.enum(["1", "3", "6", "12"]),
-  offerId: checkoutOfferId.optional(),
-});
-const customerCheckout = checkoutInput.extend({
+// Only paid-order recovery accepts historical medication identifiers.
+const customerCheckout = z.object({
+  med: z.literal("branded"),
+  plan: z.literal("1"),
+  offerId: checkoutOfferId,
   email: z.string().trim().email().max(255).toLowerCase(),
 });
 
 const checkoutAccess = createMiddleware({ type: "function" }).server(async ({ next }) => {
-  const { getRequest, setResponseHeader } = await import("@tanstack/react-start/server");
+  const { setResponseHeader } = await import("@tanstack/react-start/server");
   const { stripeCheckoutMode } = await import("./stripe-checkout-config.server");
   setResponseHeader("Cache-Control", "no-store");
   const mode = stripeCheckoutMode();
   if (!mode) throw new Error("Checkout is unavailable.");
-  const auth = getRequest().headers.get("authorization");
-  let viewer: { id: string; email: string } | null = null;
-  if (auth) {
-    const token = /^Bearer (\S+)$/i.exec(auth)?.[1];
-    if (!token) throw new Error("Sign in with a verified email to continue.");
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data, error } = await supabaseAdmin.auth.getUser(token);
-    const user = data.user;
-    const email = user?.email?.trim().toLowerCase();
-    if (error || !user?.email_confirmed_at || !email)
-      throw new Error("Sign in with a verified email to continue.");
-    viewer = { id: user.id, email };
-  }
-  if (
-    mode === "test" &&
-    (!viewer || viewer.email !== process.env.STRIPE_TEST_ALLOWED_EMAIL?.trim().toLowerCase())
-  ) {
+  const { checkoutViewer, isSandboxViewer } = await import("./checkout-viewer.server");
+  const viewer = await checkoutViewer();
+  if (mode === "test" && !isSandboxViewer(viewer)) {
     throw new Error("Checkout is unavailable for this account.");
   }
   return next({ context: { mode, viewer } });
 });
 
-export const getCheckoutMode = createServerFn({ method: "POST" })
-  .validator(checkoutInput)
-  .handler(async ({ data }) => {
-    const { stripeCheckoutMode } = await import("./stripe-checkout-config.server");
-    const { belugaCheckoutOffer } = await import("./beluga-checkout.server");
-    const mode = stripeCheckoutMode();
-    const offer = mode && belugaCheckoutOffer(mode, data.med, data.plan, data.offerId);
-    if (!offer) return { mode, available: false };
-    if (!offer.priceId) return { mode, available: true };
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: price, error } = await supabaseAdmin
-      .from("branded_monthly_prices")
-      .select("id")
-      .eq("id", offer.priceId)
-      .maybeSingle();
-    if (error) throw new Error("Could not check checkout availability.");
-    return { mode, available: Boolean(price) };
-  });
-
-export const getCheckoutAccessMode = createServerFn({ method: "POST" })
-  .middleware([checkoutAccess])
-  .handler(({ context }) => context.mode);
-
 export const getCheckoutQuote = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
   .validator(customerCheckout)
   .handler(async ({ data, context }) => {
-    const { belugaCheckoutOffer, brandedProviderOffer, belugaCheckoutIntake } =
-      await import("./beluga-checkout.server");
-    const { legacyCheckoutPrice, readBrandedCheckoutQuote } =
-      await import("./stripe-order-checkout.server");
-    if (context.viewer && context.viewer.email !== data.email) {
-      throw new Error("Use the same email for your assessment and account.");
-    }
-    const offer = belugaCheckoutOffer(context.mode, data.med, data.plan, data.offerId);
-    if (!offer) throw new Error("This plan is unavailable.");
-    if (offer.priceId) {
-      await belugaCheckoutIntake(context.mode, data.med, data.plan, data.email, offer);
-      return readBrandedCheckoutQuote({
-        med: data.med,
-        email: data.email,
-        mode: context.mode,
-        offer: brandedProviderOffer.parse(offer),
-        userId: context.viewer?.id ?? null,
-      });
-    }
-    return { ...legacyCheckoutPrice(data.med, data.plan), offerKey: null };
+    const { requireMonthlyCheckout } = await import("./beluga-checkout.server");
+    const { readBrandedCheckoutQuote } = await import("./stripe-order-checkout.server");
+    const offer = await requireMonthlyCheckout(context, data);
+    const quote = await readBrandedCheckoutQuote({
+      med: data.med,
+      email: data.email,
+      mode: context.mode,
+      offer,
+      userId: context.viewer?.id ?? null,
+    });
+    return { ...quote, sandbox: context.mode === "test" };
   });
 
 export const startCheckout = createServerFn({ method: "POST" })
@@ -109,42 +62,23 @@ export const startCheckout = createServerFn({ method: "POST" })
     const { activeStripeCheckout } = await import("./stripe-checkout-config.server");
     const { CheckoutQuoteChanged, startStripeOrderCheckout } =
       await import("./stripe-order-checkout.server");
-    const {
-      AssessmentRequired,
-      belugaCheckoutOffer,
-      checkoutOfferKey,
-      brandedProviderOffer,
-      OfferUnavailableInState,
-      providerOffer,
-      belugaCheckoutIntake,
-    } = await import("./beluga-checkout.server");
-    if (context.viewer && context.viewer.email !== data.email) {
-      throw new Error("Use the same email for your assessment and account.");
-    }
+    const { requireMonthlyCheckout, checkoutOfferKey } = await import("./beluga-checkout.server");
+    const branded = await requireMonthlyCheckout(context, data);
     try {
-      const { med, plan, email, offerId, review, quotedOffer } = data;
-      const offer = belugaCheckoutOffer(context.mode, med, plan, offerId);
-      if (!offer) throw new Error("This plan is unavailable.");
-      await belugaCheckoutIntake(context.mode, med, plan, email, offer);
-      const brandedOffer = offer.priceId ? brandedProviderOffer.parse(offer) : null;
-      if ((quotedOffer ?? null) !== (brandedOffer ? checkoutOfferKey(brandedOffer) : null)) {
-        throw new CheckoutQuoteChanged();
-      }
+      const { med, plan, email, review, quotedOffer } = data;
+      if (quotedOffer !== checkoutOfferKey(branded)) throw new CheckoutQuoteChanged();
       return {
         url: await startStripeOrderCheckout(await activeStripeCheckout(context.mode), {
           med,
           plan,
           email,
-          branded: brandedOffer ?? undefined,
-          legacyOffer: brandedOffer ? undefined : providerOffer.parse(offer),
+          branded,
           review,
           userId: context.viewer?.id ?? null,
           resultPath: "/checkout/result",
         }),
       };
     } catch (error) {
-      if (error instanceof AssessmentRequired || error instanceof OfferUnavailableInState)
-        throw error;
       if (error instanceof CheckoutQuoteChanged) {
         throw new Error(
           "Your checkout offer changed. Refresh this page to review it before paying.",

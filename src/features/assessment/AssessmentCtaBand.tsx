@@ -7,7 +7,7 @@ export function AssessmentCtaBand() {
         <div className="ctaband">
           <h2>Start your assessment today</h2>
           <p style={{ maxWidth: 520, margin: "0 auto 22px" }}>
-            A U.S.-licensed clinician reviews your information usually within 1 day.
+            Check plan availability in your state. A licensed clinician determines eligibility.
           </p>
           <Link className="btn btn-cream btn-lg" to="/qualify">
             Get started →

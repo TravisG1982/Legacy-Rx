@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { runWithStartContext } from "@tanstack/start-storage-context";
 
 const mocks = vi.hoisted(() => ({
   inserted: [] as Record<string, unknown>[],
@@ -22,33 +21,45 @@ vi.mock("@/integrations/supabase/client.server", () => ({
   },
 }));
 vi.mock("./fuse-brand.server", () => ({ fuseBrandFetch: mocks.fuseFetch }));
-vi.mock("@/features/assessment/assessment.server", () => ({ requireCompletedAssessment: mocks.requireAssessment }));
+vi.mock("@/features/assessment/assessment.server", () => ({
+  requireCompletedAssessment: mocks.requireAssessment,
+}));
 
-// @ts-expect-error Vite virtual server-function module has no declaration.
-import * as fns from "./fuse-checkout.functions.ts?tss-serverfn-split";
+import { createFuseCheckout } from "./fuse-checkout.server";
 
-const input = { med: "sema", email: "Synthetic@Example.test", leadSessionId: "lead-1", utm: { utm_source: "test" } };
-
-function call(data: unknown) {
-  return runWithStartContext(
-    { contextAfterGlobalMiddlewares: {}, request: new Request("http://localhost") } as never,
-    () => fns.createFuseCheckout_createServerFn_handler({ data }),
-  );
-}
+const input = {
+  med: "trt_inj",
+  email: "Synthetic@Example.test",
+  leadSessionId: "lead-1",
+  utm: { utm_source: "test" },
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.inserted.length = 0;
   mocks.insertError = false;
   mocks.requireAssessment.mockResolvedValue(undefined);
-  mocks.fuseFetch.mockResolvedValue({ data: { sessionId: "sess-1", embedUrl: "https://example.test/embed", expiresAt: "2026-01-01" } });
+  mocks.fuseFetch.mockResolvedValue({
+    data: { sessionId: "sess-1", embedUrl: "https://example.test/embed", expiresAt: "2026-01-01" },
+  });
 });
 
-describe("FuseHealth checkout start (synthetic data)", () => {
+describe("Disconnected FuseHealth adapter (synthetic data)", () => {
+  it.each(["sema", "tirz"])("rejects retired %s even with a forged direct request", async (med) => {
+    await expect(createFuseCheckout({ ...input, med })).rejects.toThrow();
+    expect(mocks.fuseFetch).not.toHaveBeenCalled();
+    expect(mocks.inserted).toEqual([]);
+  });
+
   it("creates a hosted session and stores a pending order using the provider-neutral event column", async () => {
-    const out = await call(input);
-    expect(out.result).toEqual({ embedUrl: "https://example.test/embed", sessionId: "sess-1" });
-    expect(mocks.fuseFetch).toHaveBeenCalledWith("/checkout/sessions", expect.objectContaining({ method: "POST" }));
+    expect(await createFuseCheckout(input)).toEqual({
+      embedUrl: "https://example.test/embed",
+      sessionId: "sess-1",
+    });
+    expect(mocks.fuseFetch).toHaveBeenCalledWith(
+      "/checkout/sessions",
+      expect.objectContaining({ method: "POST" }),
+    );
     expect(mocks.inserted).toHaveLength(1);
     const row = mocks.inserted[0]!;
     expect(row).toMatchObject({
@@ -62,16 +73,13 @@ describe("FuseHealth checkout start (synthetic data)", () => {
 
   it("requires a completed assessment before contacting the provider", async () => {
     mocks.requireAssessment.mockRejectedValue(new Error("Assessment required"));
-    const out = await call(input);
-    expect(out.error).toBeTruthy();
+    await expect(createFuseCheckout(input)).rejects.toThrow();
     expect(mocks.fuseFetch).not.toHaveBeenCalled();
     expect(mocks.inserted).toEqual([]);
   });
 
   it("does not return the session when the order cannot be saved", async () => {
     mocks.insertError = true;
-    const out = await call(input);
-    expect(out.error).toBeTruthy();
-    expect(out.result).toBeUndefined();
+    await expect(createFuseCheckout(input)).rejects.toThrow();
   });
 });

@@ -1,7 +1,7 @@
+import * as catalog from "@/features/catalog/tph-monthly.server";
 import { refundPolicyVersion, type CheckoutReview } from "./refund-policy";
 import type Stripe from "stripe";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MEDS } from "@/features/catalog/legacyrx-data";
 import {
   checkoutOfferKey,
   brandedProviderOffer,
@@ -45,7 +45,7 @@ const orderId = "15b9913e-81f3-4d41-ac84-58b79a9bef30";
 const userId = "6448ea18-6e47-4777-8e1b-a90c1042f927";
 const accountId = "acct_example";
 const origin = "https://example.test";
-const total = MEDS.sema.plans[0]!.total;
+const total = 506.7; // Historical payment fixture, independent of today’s catalog.
 const stripe = {
   checkout: { sessions: { create: mock.create, retrieve: mock.retrieve } },
   paymentIntents: { retrieve: mock.readIntent },
@@ -118,7 +118,10 @@ beforeEach(() => {
   mock.retrieve.mockResolvedValue(session);
   mock.assessmentKey.mockResolvedValue("assessment-stable-key");
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 
 it("binds a live guest order to the assessment and allows recovery by its verified email", async () => {
   mockOrderPayment({ ...row, orders: { ...row.orders, user_id: null } });
@@ -144,80 +147,64 @@ it("rejects a live key at the test checkout entry", async () => {
   expect(mock.rpc).not.toHaveBeenCalled();
 });
 
-it("rejects a changed legacy total before reserving or recording consent", async () => {
+it("rejects a retired medication before reserving or recording consent", async () => {
+  const { input } = monthlyCheckout();
   await expect(
-    startStripeOrderCheckout(account, {
-      userId,
-      email: "qa@example.test",
-      med: "sema",
-      plan: "3",
-      review: reviewFor(session.amount_total - 1),
-      resultPath: "/checkout/result",
-    }),
+    startStripeOrderCheckout(account, { ...input, med: "sema", plan: "3" }),
   ).rejects.toThrow();
   expect(mock.rpc).not.toHaveBeenCalled();
   expect(mock.create).not.toHaveBeenCalled();
 });
 
-it("uses one payment path in both modes with a server price and no patient or medication details in Stripe", async () => {
-  const input = {
-    userId,
-    email: "qa@example.test",
-    med: "sema" as const,
-    plan: "3",
-    review: reviewFor(session.amount_total),
-    resultPath: "/checkout/result",
-  };
-  expect(await startStripeOrderCheckout(account, input)).toBe(session.url);
-  expect(mock.rpc).toHaveBeenCalledWith(
-    "reserve_stripe_order_checkout",
-    expect.objectContaining({
-      p_mode: "test",
-      p_account_id: accountId,
-      p_checkout_key: "assessment-stable-key",
-      p_amount_cents: session.amount_total,
-    }),
-  );
-  const [payload, options] = mock.create.mock.calls[0]!;
-  expect(payload.line_items).toEqual([
-    {
-      quantity: 1,
-      price_data: {
-        currency: "usd",
-        unit_amount: session.amount_total,
-        product_data: { name: "LegacyRX order" },
+it("uses the same server price and private payment description in both modes", async () => {
+  const { input } = monthlyCheckout();
+  for (const mode of ["test", "live"] as const) {
+    vi.stubEnv("BELUGA_WEBHOOK_MODE", mode);
+    vi.stubEnv("STRIPE_LIVE_CHECKOUT_ENABLED", "true");
+    vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "true");
+    vi.stubEnv("BELUGA_WEBHOOK_SECRET", "synthetic-webhook-secret-for-tests");
+    vi.stubEnv("BELUGA_PRODUCTION_API_KEY", "synthetic-live-key");
+    mock.create.mockResolvedValueOnce({
+      ...session,
+      amount_total: 29900,
+      livemode: mode === "live",
+      id: "cs_" + mode + "_example",
+    });
+    expect(await startStripeOrderCheckout({ ...account, mode }, input)).toBe(session.url);
+    expect(mock.rpc).toHaveBeenCalledWith(
+      "reserve_branded_stripe_checkout",
+      expect.objectContaining({
+        p_mode: mode,
+        p_account_id: accountId,
+        p_checkout_key: "assessment-stable-key",
+        p_expected_amount_cents: 29900,
+      }),
+    );
+    const [payload, options] = mock.create.mock.calls.at(-1)!;
+    expect(payload.line_items).toEqual([
+      {
+        quantity: 1,
+        price_data: {
+          currency: "usd",
+          unit_amount: 29900,
+          product_data: { name: "LegacyRX order" },
+        },
       },
-    },
-  ]);
-  expect(payload.payment_intent_data.capture_method).toBe("automatic");
-  expect(JSON.stringify(payload)).not.toMatch(/qa@example|sema/i);
-  expect(options).toEqual({ idempotencyKey: "legacyrx-order-checkout:" + orderId });
-  mock.create.mockResolvedValueOnce({ ...session, livemode: true, id: "cs_live_example" });
-  await startStripeOrderCheckout({ ...account, mode: "live" }, input);
-  expect(mock.rpc).toHaveBeenCalledWith(
-    "reserve_stripe_order_checkout",
-    expect.objectContaining({ p_mode: "live" }),
-  );
+    ]);
+    expect(payload.payment_intent_data.capture_method).toBe("automatic");
+    expect(JSON.stringify(payload)).not.toMatch(
+      /@|medId|offerId|patientPreference|foundayo|sema|tirz/i,
+    );
+    expect(options).toEqual({ idempotencyKey: "legacyrx-order-checkout:" + orderId });
+  }
 });
 
 function monthlyCheckout() {
-  const offerId = "809444ac-5671-47dc-9df6-a14ce63eae4d";
+  const { offerId } = catalog.initialOffers.find((o) => o.product === "foundayo-tablet")!;
   const med = "branded" as const;
   const email = "verified@example.test";
-  const entry = {
-    med,
-    priceId: "foundayo-tablet-0.8",
-    pharmacyId: "synthetic",
-    patientPreference: [
-      { name: "Sample", quantity: "1", strength: "N/A", medId: "sample", refills: "0" },
-    ],
-    states: ["DC"],
-  };
   vi.stubEnv("BELUGA_STAGING_API_KEY", "synthetic");
-  vi.stubEnv(
-    "BELUGA_CHECKOUT_CATALOG",
-    JSON.stringify({ mode: "test", monthlyOffers: { [offerId]: entry } }),
-  );
+  vi.stubEnv("BELUGA_WEBHOOK_MODE", "test");
   const offer = brandedProviderOffer.parse(belugaCheckoutOffer("test", med, "1", offerId));
   const expectedAmount = 29900;
   const reserved = {
@@ -236,6 +223,7 @@ function monthlyCheckout() {
     dateOfBirth: "1990-01-01",
   });
   mock.create.mockResolvedValue({ ...session, amount_total: expectedAmount });
+  mock.retrieve.mockResolvedValue({ ...session, amount_total: expectedAmount });
   return {
     input: {
       userId,
@@ -286,6 +274,7 @@ it.each([{ data: false }, { data: null }, { data: true, error: new Error("databa
 );
 
 it("never uses resume to bypass a missing, partial or outdated receipt", async () => {
+  const { reserved, input } = monthlyCheckout();
   for (const receipt of [
     noReceipt,
     { refund_policy_accepted_at: null },
@@ -293,10 +282,10 @@ it("never uses resume to bypass a missing, partial or outdated receipt", async (
     { consultation_fee_cents: 5000 },
   ]) {
     for (const stripe_session_id of [null, session.id]) {
-      const pending = { ...payment, ...receipt, stripe_session_id };
+      const pending = { ...reserved, ...receipt, stripe_session_id };
       await expect(openStripeOrderCheckout(account, pending)).rejects.toThrow();
       await expect(
-        openStripeOrderCheckout(account, pending, undefined, reviewFor(29900)),
+        openStripeOrderCheckout(account, pending, input.email, reviewFor(34900)),
       ).rejects.toThrow();
     }
   }
@@ -306,20 +295,21 @@ it("never uses resume to bypass a missing, partial or outdated receipt", async (
 });
 
 it("requires a valid review on retry after a reservation was saved without a Session", async () => {
-  const pending = { ...payment, ...noReceipt };
-  const review = reviewFor(session.amount_total);
+  const { reserved, input } = monthlyCheckout();
+  const pending = { ...reserved, ...noReceipt };
+  const review = reviewFor(reserved.amount_cents);
   for (const invalid of [
     { ...review, accepted: false },
     { ...review, version: "old" },
   ]) {
     await expect(
-      openStripeOrderCheckout(account, pending, undefined, invalid as CheckoutReview),
+      openStripeOrderCheckout(account, pending, input.email, invalid as CheckoutReview),
     ).rejects.toThrow();
   }
   expect(mock.rpc).not.toHaveBeenCalled();
   expect(mock.create).not.toHaveBeenCalled();
   mock.rpc.mockResolvedValueOnce({ data: true });
-  await expect(openStripeOrderCheckout(account, pending, undefined, review)).resolves.toBe(
+  await expect(openStripeOrderCheckout(account, pending, input.email, review)).resolves.toBe(
     session.url,
   );
   expect(mock.rpc).toHaveBeenNthCalledWith(
@@ -327,7 +317,7 @@ it("requires a valid review on retry after a reservation was saved without a Ses
     "accept_checkout_refund_policy",
     expect.objectContaining({
       p_order_id: orderId,
-      p_amount_cents: session.amount_total,
+      p_amount_cents: reserved.amount_cents,
       p_consultation_fee_cents: 4900,
     }),
   );
@@ -335,10 +325,15 @@ it("requires a valid review on retry after a reservation was saved without a Ses
 });
 
 it("only records an explicit review for an open, matching pre-policy session", async () => {
-  const pending = { ...payment, ...noReceipt, stripe_session_id: session.id };
+  const { reserved, input } = monthlyCheckout();
+  const pending = { ...reserved, ...noReceipt, stripe_session_id: session.id };
   const resume = () =>
-    openStripeOrderCheckout(account, pending, undefined, reviewFor(session.amount_total));
-  mock.retrieve.mockResolvedValueOnce({ ...session, status: "complete" });
+    openStripeOrderCheckout(account, pending, input.email, reviewFor(reserved.amount_cents));
+  mock.retrieve.mockResolvedValueOnce({
+    ...session,
+    amount_total: reserved.amount_cents,
+    status: "complete",
+  });
   await expect(resume()).resolves.toContain("/checkout/result");
   mock.retrieve.mockResolvedValueOnce({ ...session, amount_total: 1 });
   await expect(resume()).rejects.toThrow(/match/);
@@ -351,15 +346,16 @@ it("only records an explicit review for an open, matching pre-policy session", a
     "accept_checkout_refund_policy",
     expect.objectContaining({
       p_order_id: orderId,
-      p_amount_cents: session.amount_total,
+      p_amount_cents: reserved.amount_cents,
     }),
   );
   expect(mock.create).not.toHaveBeenCalled();
 });
 
 it("reuses the original receipt on resume and never stamps older paid orders", async () => {
+  const { reserved } = monthlyCheckout();
   await expect(
-    openStripeOrderCheckout(account, { ...payment, stripe_session_id: session.id }),
+    openStripeOrderCheckout(account, { ...reserved, stripe_session_id: session.id }),
   ).resolves.toBe(session.url);
   await expect(
     openStripeOrderCheckout(account, { ...payment, ...noReceipt, payment_status: "paid" }),
@@ -420,8 +416,12 @@ it("creates a monthly Checkout Session without a legacy plan and sends Stripe on
       p_offer: input.branded,
     }),
   );
-  expect(mock.contact).toHaveBeenCalledWith("branded", input.email);
-  expect(input.branded.states).toEqual(["DC"]);
+  expect(mock.contact).toHaveBeenCalledWith("branded", input.email, {
+    mode: "test",
+    offerId: input.branded.offerId,
+  });
+  expect(input.branded.states).toContain("DC");
+  expect(input.branded.pharmacyId).toBe("271328");
   const [payload] = mock.create.mock.calls[0];
   expect(payload.line_items[0].price_data.unit_amount).toBe(29900);
   expect(JSON.stringify(payload)).not.toMatch(
@@ -449,6 +449,8 @@ it("rejects a mismatch between the branded quote and reservation before sending 
 });
 
 it("revalidates the original assessment and coverage on resume before creating a missing Session", async () => {
+  const foundayo = catalog.initialOffers.find((o) => o.product === "foundayo-tablet")!;
+  vi.spyOn(catalog, "initialOffer").mockReturnValue({ ...foundayo, states: ["DC"] });
   const { reserved, input } = monthlyCheckout();
   const resume = () => openStripeOrderCheckout(account, reserved, input.email);
   mock.assessmentKey.mockResolvedValueOnce("another assessment");
@@ -467,52 +469,50 @@ it("revalidates the original assessment and coverage on resume before creating a
   ).rejects.toThrow();
   expect(mock.create).not.toHaveBeenCalled();
   await expect(resume()).resolves.toBe(session.url);
-  vi.stubEnv("BELUGA_CHECKOUT_CATALOG", "");
+  vi.stubEnv("BELUGA_STAGING_API_KEY", "");
   await expect(resume()).rejects.toThrow();
   expect(mock.create).toHaveBeenCalledTimes(1);
 });
 
-it("rechecks a restricted legacy reservation before retrying a missing Stripe session", async () => {
-  const offer = {
+it.each([null, session.id])(
+  "blocks retired and missing offers on pending orders (session %s)",
+  async (stripe_session_id) => {
+    const { reserved, input } = monthlyCheckout();
+    for (const pending of [
+      payment,
+      { ...reserved, checkout_offer: null },
+      { ...reserved, checkout_offer: { ...input.branded, pharmacyId: "other" } },
+    ]) {
+      await expect(
+        openStripeOrderCheckout(account, { ...pending, stripe_session_id }, input.email),
+      ).rejects.toThrow();
+    }
+    expect(mock.create).not.toHaveBeenCalled();
+    expect(mock.retrieve).not.toHaveBeenCalled();
+  },
+);
+
+it("does not start a fresh payment for a retired treatment with restricted coverage", async () => {
+  const old = {
     states: ["FL"],
     pharmacyId: "synthetic",
     patientPreference: [
-      { name: "Sample", quantity: "1", strength: "N/A", medId: "sample", refills: "0" },
+      { name: "Legacy", quantity: "1", strength: "1", medId: "older", refills: "0" },
     ],
   };
-  const email = "example@example.test";
-  const contact = {
-    firstName: "Sample",
-    lastName: "Person",
-    phone: "2025550101",
-    email,
-    dateOfBirth: "1990-01-01",
-  };
-  const configure = (states: string[]) =>
-    vi.stubEnv(
-      "BELUGA_CHECKOUT_CATALOG",
-      JSON.stringify({ mode: "test", offers: { sema: { "1": { ...offer, states } } } }),
-    );
-  vi.stubEnv("BELUGA_STAGING_API_KEY", "synthetic");
-  const resume = () =>
-    openStripeOrderCheckout(account, { ...payment, checkout_offer: offer }, email);
-  configure(["FL"]);
-  mock.contact.mockResolvedValue({ ...contact, state: "Kansas" });
-  await expect(resume()).rejects.toThrow(/unavailable in your state/);
-  configure(["FL", "KS"]);
-  await expect(resume()).rejects.toThrow();
+  await expect(
+    openStripeOrderCheckout(account, { ...payment, checkout_offer: old }, "test@example.test"),
+  ).rejects.toThrow();
   expect(mock.create).not.toHaveBeenCalled();
-  configure(["FL"]);
-  mock.contact.mockResolvedValue({ ...contact, state: "Florida" });
-  await expect(resume()).resolves.toBe(session.url);
 });
 
 it("retries uncertain creates with identical parameters and never replaces a known Checkout Session", async () => {
+  const { reserved, input } = monthlyCheckout();
   mock.create.mockRejectedValueOnce(new Error("timeout"));
-  await expect(openStripeOrderCheckout(account, payment)).rejects.toThrow("timeout");
-  await openStripeOrderCheckout(account, payment);
+  await expect(openStripeOrderCheckout(account, reserved, input.email)).rejects.toThrow("timeout");
+  await openStripeOrderCheckout(account, reserved, input.email);
   expect(mock.create.mock.calls[0]).toEqual(mock.create.mock.calls[1]);
-  const bound = { ...payment, stripe_session_id: session.id };
+  const bound = { ...reserved, stripe_session_id: session.id };
   expect(await openStripeOrderCheckout(account, bound)).toBe(session.url);
   mock.retrieve.mockRejectedValueOnce(new Error("timeout"));
   await expect(openStripeOrderCheckout(account, bound)).rejects.toThrow("timeout");

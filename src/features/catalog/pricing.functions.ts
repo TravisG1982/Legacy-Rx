@@ -1,65 +1,34 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import type { AdminPricingRow, LivePrices } from "./pricing-types";
 import { brandedMonthlyPriceCents, brandedPriceId, type BrandedPrice } from "./branded-pricing";
 
-/** Public read: prices from the checked-in LegacyRX catalog, product_id -> price. */
-export const getLivePrices = createServerFn({ method: "GET" }).handler(
-  async (): Promise<LivePrices> => {
-    const { fetchLivePrices } = await import("./pricing.server");
-    const { PRICED_PRODUCT_IDS } = await import("./pricing-types");
-    try {
-      const { prices, source } = await fetchLivePrices();
-      const scoped: Record<string, number> = {};
-      for (const id of PRICED_PRODUCT_IDS) {
-        const value = prices[id];
-        if (typeof value === "number" && Number.isFinite(value)) scoped[id] = value;
-      }
-      return { ok: true, prices: scoped, source };
-    } catch (error) {
-      return { ok: false, prices: {}, error: (error as Error).message };
-    }
-  },
-);
+export const getMonthlyPlans = createServerFn({ method: "GET" }).handler(async () => {
+  const { setResponseHeader } = await import("@tanstack/react-start/server");
+  setResponseHeader("Cache-Control", "no-store");
+  const { readMonthlyListings } = await import("./monthly-plans.server");
+  return readMonthlyListings();
+});
 
 /** Gated: product list and display prices for the admin dashboard. */
 export const adminListPricing = createServerFn({ method: "GET" }).handler(async () => {
-  const { fetchCatalog, fetchLivePrices } = await import("./pricing.server");
   const { requireAdminAccess, auditAdminAction } =
     await import("@/features/admin/admin-access.server");
-  const { PRICED_PRODUCT_IDS } = await import("./pricing-types");
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   const actor = await requireAdminAccess("view_pricing", "view_pricing", "pricing");
 
   try {
-    const [catalog, live, branded] = await Promise.all([
-      fetchCatalog(),
-      fetchLivePrices(),
-      supabaseAdmin.from("branded_monthly_prices").select("*").order("product"),
-    ]);
+    const branded = await supabaseAdmin.from("branded_monthly_prices").select("*");
     if (branded.error) throw new Error("Could not load monthly prices.");
     const monthly = branded.data.sort(
       (a, b) =>
         a.product.localeCompare(b.product) || parseFloat(a.strength) - parseFloat(b.strength),
     );
-    const byId = new Map(catalog.map((row) => [row.productId, row]));
-    const rows: AdminPricingRow[] = PRICED_PRODUCT_IDS.map((id) => {
-      const item = byId.get(id);
-      const price = live.prices[id];
-      return {
-        productId: id,
-        name: item?.name ?? "",
-        sku: item?.sku ?? "",
-        price: typeof price === "number" ? price : (item?.price ?? null),
-      };
-    });
     await auditAdminAction(actor.userId, "view_pricing", "pricing", null, "success");
-    return { authenticated: true as const, rows, monthly, error: null, source: live.source };
+    return { authenticated: true as const, monthly, error: null };
   } catch {
     await auditAdminAction(actor.userId, "view_pricing", "pricing", null, "failure");
     return {
       authenticated: true as const,
-      rows: [] as AdminPricingRow[],
       monthly: [] as BrandedPrice[],
       error: "Could not load current prices.",
     };
@@ -104,9 +73,9 @@ export const adminUpdateBrandedPrice = createServerFn({ method: "POST" })
     };
   });
 
-/** Historical update endpoint; price editing remains unavailable until an owned catalog exists. */
+/** The historical endpoint cannot edit FuseHealth prices. */
 export const adminUpdatePricing = createServerFn({ method: "POST" })
-  .inputValidator((data: unknown) => data)
+  .validator((data: unknown) => data)
   .handler(async ({ data }) => {
     const { requireAdminAccess, auditAdminAction, validateAdminInput } =
       await import("@/features/admin/admin-access.server");

@@ -12,17 +12,21 @@ import {
 import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
+import socialImage from "@/assets/legacy-rx-hero.webp";
 import faviconAsset from "../assets/favicon.png";
 import { Header, TrustBar } from "@/components/layout/Header";
 import { Footer } from "@/components/layout/Footer";
 import { Toaster } from "../components/ui/sonner";
+import { supabase } from "@/integrations/supabase/client";
+import { invalidateAssessment } from "@/features/assessment/assessment.functions";
+import { createPlanSessionHandler } from "@/features/assessment/plan-preference";
 import { purgeLegacyPromo } from "@/features/assessment/funnel-store";
 
 import { purgeLegacyTrackingState } from "@/features/analytics/analytics-consent";
 import { publicSiteOrigin } from "../lib/site-url";
 
 const siteUrl = publicSiteOrigin(import.meta.env.VITE_SITE_URL);
-const socialImageUrl = siteUrl && `${siteUrl}/og-image.png`;
+const socialImageUrl = siteUrl && new URL(socialImage, siteUrl).href;
 
 function NotFoundComponent() {
   return (
@@ -73,7 +77,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       {
         name: "description",
         content:
-          "Doctor-prescribed compounded GLP-1 treatment. Flat monthly pricing. Start your assessment with a U.S.-licensed clinician.",
+          "Explore clinician-guided weight loss plans, monthly prices by strength and other LegacyRX programs.",
       },
       { name: "author", content: "LegacyRX" },
       { name: "facebook-domain-verification", content: "vatb6d25eiy40xsz2swshc6fucgtrk" },
@@ -81,7 +85,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       {
         property: "og:description",
         content:
-          "Doctor-prescribed compounded GLP-1 treatment. Flat monthly pricing. Start your assessment with a U.S.-licensed clinician.",
+          "Explore clinician-guided weight loss plans, monthly prices by strength and other LegacyRX programs.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary" },
@@ -89,7 +93,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       {
         name: "twitter:description",
         content:
-          "Doctor-prescribed compounded GLP-1 treatment. Flat monthly pricing. Start your assessment with a U.S.-licensed clinician.",
+          "Explore clinician-guided weight loss plans, monthly prices by strength and other LegacyRX programs.",
       },
       ...(socialImageUrl
         ? [
@@ -136,6 +140,16 @@ function RootComponent() {
     select: (state) => state.matches.find((match) => match.staticData.layout)?.staticData.layout,
   });
   const showSiteChrome = layout === undefined;
+
+  useEffect(() => {
+    const { data } = supabase.auth.onAuthStateChange(
+      createPlanSessionHandler(() => {
+        // Local state has already been reset, even if the device is offline.
+        void invalidateAssessment({ data: "monthly" }).catch(() => undefined);
+      }),
+    );
+    return () => data.subscription.unsubscribe();
+  }, []);
 
   // Wipe the old cross-visit promo storage: no discount applies by default.
   useEffect(() => {

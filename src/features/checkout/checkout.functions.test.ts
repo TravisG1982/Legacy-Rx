@@ -1,7 +1,16 @@
-import { refundPolicyVersion } from "./refund-policy";
 import { runWithStartContext } from "@tanstack/start-storage-context";
-import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
-import { tphMonthlyOffer } from "@/features/catalog/tph-monthly.server";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as catalog from "@/features/catalog/tph-monthly.server";
+import { buildBelugaIntake } from "@/integrations/beluga/beluga-api.server";
+import { requiresSyncVisit } from "@/integrations/beluga/beluga-booking.server";
+import {
+  belugaCheckoutOffer,
+  belugaCheckoutIntake,
+  OfferUnavailableInState,
+  checkoutOfferKey,
+  brandedProviderOffer,
+} from "./beluga-checkout.server";
+import { refundPolicyVersion } from "./refund-policy";
 
 const mocks = vi.hoisted(() => ({
   getUser: vi.fn(),
@@ -70,10 +79,19 @@ const reviewFor = (quotedAmount: number) => ({
   version: refundPolicyVersion,
   quotedAmount,
 });
+const [injection, tablet, , foundayo] = catalog.initialOffers;
+const monthlyId = injection.offerId;
+const brandedRequest = () => ({
+  med: "branded",
+  plan: "1",
+  offerId: monthlyId,
+  email,
+  quotedOffer: checkoutOfferKey(injection),
+});
 const start = () =>
   request(() =>
     handlers.startCheckout_createServerFn_handler({
-      data: { med: "sema", plan: "3", email, review: reviewFor(50670) },
+      data: { ...brandedRequest(), review: reviewFor(34900) },
     }),
   );
 const intake = () =>
@@ -112,8 +130,6 @@ const assessmentContact = {
   phone: "2025550101",
   email,
 };
-const catalog = (mode: "test" | "live") =>
-  JSON.stringify({ mode, offers: { sema: { "3": offer } } });
 const payment = {
   order_id: orderId,
   payment_status: "paid",
@@ -134,10 +150,6 @@ const paidProgress = {
   prescription_written: false,
 };
 
-beforeAll(async () => {
-  await import("./beluga-checkout.server");
-});
-
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.authorization.mockReturnValue("Bearer synthetic");
@@ -145,7 +157,7 @@ beforeEach(() => {
   mocks.getUser.mockResolvedValue({
     data: { user: { id: "owner", email, email_confirmed_at: "2026-12-01" } },
   });
-  mocks.getPayment.mockResolvedValue(payment);
+  mocks.getPayment.mockResolvedValue({ ...payment, checkout_offer: offer });
   mocks.getProgress.mockResolvedValue(paidProgress);
   mocks.bookingRows.mockResolvedValue({ data: [], error: null });
   vi.stubGlobal("fetch", mocks.fetch);
@@ -154,9 +166,11 @@ beforeEach(() => {
   mocks.contact.mockResolvedValue(assessmentContact);
   vi.stubEnv("STRIPE_TEST_ALLOWED_EMAIL", email);
   vi.stubEnv("BELUGA_STAGING_API_KEY", "synthetic-test-key");
-  vi.stubEnv("BELUGA_CHECKOUT_CATALOG", catalog("test"));
+  vi.stubEnv("BELUGA_WEBHOOK_MODE", "test");
+  vi.stubEnv("STRIPE_LIVE_CHECKOUT_ENABLED", "false");
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -173,7 +187,7 @@ it.each([
 ])("rejects invalid checkout acknowledgement %j before reserving an order", async (review) => {
   const result = await request(() =>
     handlers.startCheckout_createServerFn_handler({
-      data: { med: "sema", plan: "3", email, review },
+      data: { ...brandedRequest(), review },
     }),
   );
   expect(result.error).toBeTruthy();
@@ -181,14 +195,14 @@ it.each([
 });
 
 it("does not trust a client-supplied fee or acceptance time", async () => {
-  const review = { ...reviewFor(50670), fee: 1, acceptedAt: "2020-01-01" };
+  const review = { ...reviewFor(34900), fee: 1, acceptedAt: "2020-01-01" };
   const result = await request(() =>
     handlers.startCheckout_createServerFn_handler({
-      data: { med: "sema", plan: "3", email, review },
+      data: { ...brandedRequest(), review },
     }),
   );
   expect(result.error).toBeUndefined();
-  expect(mocks.begin.mock.calls[0][1].review).toEqual(reviewFor(50670));
+  expect(mocks.begin.mock.calls[0][1].review).toEqual(reviewFor(34900));
 });
 
 it("requests review only on an owned pending order without a current receipt", async () => {
@@ -235,28 +249,15 @@ it("requires a verified Sandbox account and validates the configured intake befo
 });
 
 it("quotes the configured monthly price and passes only the accepted offer to checkout", async () => {
-  const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
-  const priceId = "wegovy-injection-0.25";
-  const terms = brandedProviderOffer.parse({
-    ...offer,
-    priceId,
-    states: tphMonthlyOffer(priceId)!.states,
-  });
+  const terms = brandedProviderOffer.parse(injection);
   const offerKey = checkoutOfferKey(terms);
-  const data = { med: "sema", plan: "1", email };
-  vi.stubEnv(
-    "BELUGA_CHECKOUT_CATALOG",
-    JSON.stringify({
-      mode: "test",
-      offers: { sema: { "1": { ...offer, priceId } } },
-    }),
-  );
+  const data = { med: "branded", plan: "1", email, offerId: monthlyId };
   const quoted = { amountCents: 34900, productName: "Wegovy injection 0.25 mg", offerKey };
   mocks.quote.mockResolvedValue(quoted);
   const quote = await request(() => handlers.getCheckoutQuote_createServerFn_handler({ data }));
-  expect(quote.result).toEqual(quoted);
+  expect(quote.result).toEqual({ ...quoted, sandbox: true });
   expect(mocks.quote).toHaveBeenCalledWith({
-    med: "sema",
+    med: "branded",
     email,
     mode: "test",
     userId: "owner",
@@ -282,6 +283,7 @@ it("quotes the configured monthly price and passes only the accepted offer to ch
 });
 
 function useMockLiveCheckout() {
+  vi.stubEnv("STRIPE_LIVE_CHECKOUT_ENABLED", "true");
   mocks.mode.mockReturnValue("live");
   vi.stubEnv("BELUGA_PRODUCTION_API_KEY", "synthetic-live-key");
   vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "true");
@@ -290,11 +292,10 @@ function useMockLiveCheckout() {
 }
 
 it("quotes only the activated TPH Favorite and rechecks server-side coverage after a quote", async () => {
-  const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
-  const offerId = "809444ac-5671-47dc-9df6-a14ce63eae4d";
+  const offerId = foundayo.offerId;
   const priceId = "foundayo-tablet-0.8";
   const data = { med: "branded", plan: "1", email, offerId };
-  const selected = brandedProviderOffer.parse({ ...tphMonthlyOffer(priceId), offerId });
+  const selected = brandedProviderOffer.parse({ ...catalog.tphMonthlyOffer(priceId), offerId });
   const quote = {
     productName: "Foundayo tablet 0.8 mg",
     amountCents: 29900,
@@ -302,19 +303,13 @@ it("quotes only the activated TPH Favorite and rechecks server-side coverage aft
   };
   useMockLiveCheckout();
   mocks.authorization.mockReturnValue(null);
-  const configure = (states?: string[]) =>
-    vi.stubEnv(
-      "BELUGA_CHECKOUT_CATALOG",
-      JSON.stringify({
-        mode: "live",
-        monthlyOffers: { [offerId]: { priceId, states } },
-      }),
-    );
+  const lookup = vi.spyOn(catalog, "initialOffer");
+  const configure = (states = foundayo.states) => lookup.mockReturnValue({ ...foundayo, states });
   configure();
   mocks.quote.mockResolvedValue(quote);
   expect(
     (await request(() => handlers.getCheckoutQuote_createServerFn_handler({ data }))).result,
-  ).toEqual(quote);
+  ).toEqual({ ...quote, sandbox: false });
   expect(mocks.quote).toHaveBeenCalledWith(
     expect.objectContaining({ med: "branded", offer: selected }),
   );
@@ -350,30 +345,11 @@ it("quotes only the activated TPH Favorite and rechecks server-side coverage aft
 });
 
 it("keeps checkout coverage and old quote metadata separate from booking eligibility", async () => {
-  const { belugaCheckoutOffer, belugaCheckoutIntake, OfferUnavailableInState } =
-    await import("./beluga-checkout.server");
   useMockLiveCheckout();
-  const ids = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
-  const states = ["KS", "FL"];
-  const offers = [
-    { priceId: "wegovy-injection-0.5", states, syncStates: ["KS", "WV"] },
-    { priceId: "zepbound-injection-5", states, syncStates: [] },
-    { priceId: "foundayo-tablet-0.8", states },
-  ];
-  vi.stubEnv(
-    "BELUGA_CHECKOUT_CATALOG",
-    JSON.stringify({
-      mode: "live",
-      monthlyOffers: Object.fromEntries(offers.map((offer, i) => [ids[i], offer])),
-    }),
-  );
-  const selections = ids.map((id) => belugaCheckoutOffer("live", "branded", "1", id)!);
-  expect(selections.map((selection) => selection.syncStates)).toEqual([
-    ["KS", "WV"],
-    [],
-    undefined,
-  ]);
-  for (const selection of selections) {
+  const lookup = vi.spyOn(catalog, "initialOffer");
+  for (const item of [injection, tablet, foundayo]) {
+    lookup.mockReturnValue({ ...item, states: ["FL", "KS"] });
+    const selection = belugaCheckoutOffer("live", "branded", "1", item.offerId)!;
     expect(selection.states).toEqual(["FL", "KS"]);
     const load = () => belugaCheckoutIntake("live", "branded", "1", email, selection);
     mocks.contact.mockResolvedValueOnce({ ...assessmentContact, state: "Kansas" });
@@ -384,24 +360,11 @@ it("keeps checkout coverage and old quote metadata separate from booking eligibi
 });
 
 it("keeps a paid snapshot readable without letting its obsolete empty list disable booking", async () => {
-  const { belugaCheckoutOffer, brandedProviderOffer, checkoutOfferKey } =
-    await import("./beluga-checkout.server");
-  const { buildBelugaIntake } = await import("@/integrations/beluga/beluga-api.server");
-  const { requiresSyncVisit } = await import("@/integrations/beluga/beluga-booking.server");
-  const offerId = "809444ac-5671-47dc-9df6-a14ce63eae4d";
-  const priceId = "foundayo-tablet-0.8";
   useMockLiveCheckout();
-  function configure(syncStates: string[]) {
-    vi.stubEnv(
-      "BELUGA_CHECKOUT_CATALOG",
-      JSON.stringify({ mode: "live", monthlyOffers: { [offerId]: { priceId, syncStates } } }),
-    );
-    return belugaCheckoutOffer("live", "branded", "1", offerId);
-  }
-  expect(configure(["CA"])).toBeNull();
-  const selected = brandedProviderOffer.parse(configure([]));
+  expect(brandedProviderOffer.safeParse({ ...foundayo, syncStates: ["CA"] }).success).toBe(false);
+  const selected = brandedProviderOffer.parse({ ...foundayo, syncStates: [] });
   expect(selected.syncStates).toEqual([]);
-  const changed = brandedProviderOffer.parse(configure(["WV"]));
+  const changed = brandedProviderOffer.parse({ ...foundayo, syncStates: ["WV"] });
   expect(checkoutOfferKey(selected)).not.toBe(checkoutOfferKey(changed));
   mocks.contact.mockResolvedValue({ ...assessmentContact, state: "Kansas" });
   mocks.getPayment.mockResolvedValue({
@@ -418,84 +381,33 @@ it("keeps a paid snapshot readable without letting its obsolete empty list disab
   expect((await intake()).result).toEqual({ state: "sync", url: formLink });
 });
 
-it.each(["offers", "monthlyOffers"] as const)(
-  "requires verified coverage before a live %s branded quote or payment",
-  async (source) => {
-    const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
-    const med = "sema";
-    const offerId = source === "monthlyOffers" ? "8b0d8fd1-872b-42bf-ae98-c63557693243" : undefined;
-    const data = { med, plan: "1", email, offerId };
-    const entry = tphMonthlyOffer("wegovy-injection-0.25")!;
-    const selected = brandedProviderOffer.parse({ ...entry, offerId, states: ["FL"] });
-    const quoted = {
-      amountCents: 34900,
-      productName: "Wegovy injection 0.25 mg",
-      offerKey: checkoutOfferKey(selected),
-    };
-    const quote = () => request(() => handlers.getCheckoutQuote_createServerFn_handler({ data }));
-    const pay = () =>
-      request(() =>
+it.each(["sema", "branded"])("rejects %s with no valid initial offer", async (med) => {
+  useMockLiveCheckout();
+  const data = { med, plan: "1", email, offerId: crypto.randomUUID() };
+  expect(
+    (await request(() => handlers.getCheckoutQuote_createServerFn_handler({ data }))).error,
+  ).toBeTruthy();
+  expect(
+    (
+      await request(() =>
         handlers.startCheckout_createServerFn_handler({
-          data: { ...data, review: reviewFor(quoted.amountCents), quotedOffer: quoted.offerKey },
+          data: { ...data, review: reviewFor(34900) },
         }),
-      );
-    function configure(states?: string[]) {
-      vi.stubEnv(
-        "BELUGA_CHECKOUT_CATALOG",
-        JSON.stringify({
-          mode: "live",
-          ...(offerId
-            ? { monthlyOffers: { [offerId]: { ...entry, med, states } } }
-            : { offers: { [med]: { "1": { ...entry, states } } } }),
-        }),
-      );
-    }
-    useMockLiveCheckout();
-    mocks.quote.mockResolvedValue(quoted);
+      )
+    ).error,
+  ).toBeTruthy();
+  expect(mocks.quote).not.toHaveBeenCalled();
+  expect(mocks.begin).not.toHaveBeenCalled();
+});
 
-    configure();
-    expect(
-      (await request(() => handlers.getCheckoutMode_createServerFn_handler({ data }))).result,
-    ).toEqual({ mode: "live", available: false });
-    expect((await quote()).error).toEqual(new Error("This plan is unavailable."));
-    expect((await pay()).error).toBeTruthy();
-    configure(["NY"]);
-    expect((await quote()).error).toEqual(new Error("This plan is unavailable in your state."));
-    expect((await pay()).error).toEqual(new Error("This plan is unavailable in your state."));
-    expect(mocks.quote).not.toHaveBeenCalled();
-    expect(mocks.begin).not.toHaveBeenCalled();
-
-    configure(["FL"]);
-    expect((await quote()).result).toEqual(quoted);
-    expect((await pay()).result).toEqual({ url: "https://checkout.stripe.com/example" });
-    expect(mocks.begin).toHaveBeenCalledExactlyOnceWith(
-      { mode: "live" },
-      expect.objectContaining({
-        review: reviewFor(quoted.amountCents),
-        branded: selected,
-      }),
-    );
-  },
-);
-
-it("quotes either monthly variant from the same assessment path and enforces its state and checkout identity", async () => {
-  const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
-  const firstId = "8b0d8fd1-872b-42bf-ae98-c63557693243";
-  const secondId = "d8ab4acf-e554-4f6e-b2be-4877b7a79919";
-  const first = { ...offer, med: "sema", priceId: "wegovy-injection-0.25", states: ["FL"] };
-  const second = {
-    ...first,
-    priceId: "wegovy-injection-0.5",
-    patientPreference: [{ ...offer.patientPreference[0], medId: "synthetic-second" }],
-  };
-  vi.stubEnv(
-    "BELUGA_CHECKOUT_CATALOG",
-    JSON.stringify({
-      mode: "test",
-      monthlyOffers: { [firstId]: first, [secondId]: second },
-    }),
+it("quotes both Wegovy forms and checks the actual state and offer identity on payment", async () => {
+  const [first, second] = [injection, tablet].map((item) => ({ ...item, states: ["FL"] }));
+  const firstId = first.offerId,
+    secondId = second.offerId;
+  vi.spyOn(catalog, "initialOffer").mockImplementation((id) =>
+    [first, second].find((item) => item.offerId === id),
   );
-  const data = { med: "sema", plan: "1", email };
+  const data = { med: "branded", plan: "1", email };
   const quotes = [first, second].map((entry, index) => {
     const terms = brandedProviderOffer.parse({ ...entry, offerId: [firstId, secondId][index] });
     return {
@@ -514,7 +426,7 @@ it("quotes either monthly variant from the same assessment path and enforces its
           }),
         )
       ).result,
-    ).toEqual(quotes[index]);
+    ).toEqual({ ...quotes[index], sandbox: true });
   }
   expect(
     (
@@ -574,27 +486,22 @@ it("quotes either monthly variant from the same assessment path and enforces its
 });
 
 it("requires a fresh confirmation when a same-price offer changes before payment", async () => {
-  const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
-  const original = brandedProviderOffer.parse({ ...offer, priceId: "wegovy-injection-0.25" });
+  const original = brandedProviderOffer.parse(injection);
   const data = {
-    med: "sema",
+    med: "branded",
+    offerId: monthlyId,
     plan: "1",
     email,
     review: reviewFor(34900),
     quotedOffer: checkoutOfferKey(original),
   };
+  const lookup = vi.spyOn(catalog, "initialOffer");
   for (const changed of [
     { ...original, priceId: "wegovy-injection-0.5" },
     { ...original, pharmacyId: "new-pharmacy" },
-    offer,
+    { ...original, states: ["FL", "NY"] },
   ]) {
-    vi.stubEnv(
-      "BELUGA_CHECKOUT_CATALOG",
-      JSON.stringify({
-        mode: "test",
-        offers: { sema: { "1": changed } },
-      }),
-    );
+    lookup.mockReturnValue({ ...injection, ...changed, states: changed.states! });
     const response = await request(() => handlers.startCheckout_createServerFn_handler({ data }));
     expect(response.error).toEqual(
       new Error("Your checkout offer changed. Refresh this page to review it before paying."),
@@ -603,12 +510,13 @@ it("requires a fresh confirmation when a same-price offer changes before payment
   expect(mocks.begin).not.toHaveBeenCalled();
 });
 
-it("uses the same checkout in live mode only with a live catalog and receiver", async () => {
+it("uses live checkout only after explicit activation with the live receiver", async () => {
   useMockLiveCheckout();
   vi.stubEnv("STRIPE_TEST_ALLOWED_EMAIL", "other@example.test");
+  vi.stubEnv("STRIPE_LIVE_CHECKOUT_ENABLED", "false");
   expect((await start()).error).toBeTruthy();
   expect(mocks.begin).not.toHaveBeenCalled();
-  vi.stubEnv("BELUGA_CHECKOUT_CATALOG", catalog("live"));
+  vi.stubEnv("STRIPE_LIVE_CHECKOUT_ENABLED", "true");
   expect((await start()).result).toEqual({ url: "https://checkout.stripe.com/example" });
   expect(mocks.begin).toHaveBeenCalledWith({ mode: "live" }, expect.any(Object));
   mocks.authorization.mockReturnValue(null);
@@ -927,44 +835,35 @@ it("does not offer a link for an ordinary visit or another order or environment"
 it.each(["branded", "sema"] as const)(
   "enforces the paid %s coverage after assessment recovery even when the catalog expands",
   async (med) => {
-    const { checkoutOfferKey, brandedProviderOffer } = await import("./beluga-checkout.server");
     const branded = med === "branded";
-    const offerId = "809444ac-5671-47dc-9df6-a14ce63eae4d";
-    const priceId = "foundayo-tablet-0.8";
-    const configure = (states: string[]) =>
-      vi.stubEnv(
-        "BELUGA_CHECKOUT_CATALOG",
-        JSON.stringify({
-          mode: "test",
-          ...(branded
-            ? { monthlyOffers: { [offerId]: { ...offer, med, states, priceId } } }
-            : { offers: { sema: { "3": { ...offer, states } } } }),
+    const offerId = foundayo.offerId;
+    const lookup = vi.spyOn(catalog, "initialOffer");
+    const configure = (states: string[]) => lookup.mockReturnValue({ ...foundayo, states });
+    configure(["FL"]);
+    const terms = brandedProviderOffer.parse({ ...foundayo, states: ["FL"] });
+    // A pre-cutover order is still recoverable. New orders can only be branded.
+    let snapshot = { ...offer, states: ["FL"] };
+    if (branded) {
+      const checkout = await request(() =>
+        handlers.startCheckout_createServerFn_handler({
+          data: {
+            med,
+            plan: "1",
+            email,
+            offerId,
+            quotedOffer: checkoutOfferKey(terms),
+            review: reviewFor(29900),
+            states: ["KS"],
+          },
         }),
       );
-    configure(["FL"]);
-    const terms = brandedProviderOffer.parse({ ...offer, priceId, offerId, states: ["FL"] });
-    const checkout = branded
-      ? await request(() =>
-          handlers.startCheckout_createServerFn_handler({
-            data: {
-              med,
-              plan: "1",
-              email,
-              offerId,
-              quotedOffer: checkoutOfferKey(terms),
-              review: reviewFor(29900),
-              states: ["KS"],
-            },
-          }),
-        )
-      : await start();
-    expect(checkout.result).toEqual({ url: "https://checkout.stripe.com/example" });
-    const reservation = mocks.begin.mock.calls[0][1];
-    const snapshot = reservation.branded ?? reservation.legacyOffer;
+      expect(checkout.result).toEqual({ url: "https://checkout.stripe.com/example" });
+      snapshot = mocks.begin.mock.calls[0][1].branded;
+    }
     mocks.getPayment.mockResolvedValue({
       ...payment,
       medication: med,
-      plan_id: reservation.plan,
+      plan_id: branded ? "1" : "3",
       checkout_offer: snapshot,
     });
     configure(["FL", "KS"]);
@@ -980,7 +879,12 @@ it.each(["branded", "sema"] as const)(
     expect(create).not.toHaveBeenCalled();
     expect(snapshot.states).toEqual(["FL"]);
     expect((await intake()).result).toEqual({ state: "ready", url: formLink });
-    expect(create).toHaveBeenCalledExactlyOnceWith({ ...assessmentContact, ...offer });
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      ...assessmentContact,
+      ...(branded
+        ? { pharmacyId: foundayo.pharmacyId, patientPreference: foundayo.patientPreference }
+        : offer),
+    });
   },
 );
 
@@ -1016,13 +920,6 @@ it("uses only the saved monthly selection after payment, including after assessm
 
 it("continues a frozen branded order and never switches an older order to a newly configured treatment", async () => {
   const branded = { ...offer, priceId: "wegovy-injection-0.25" };
-  vi.stubEnv(
-    "BELUGA_CHECKOUT_CATALOG",
-    JSON.stringify({
-      mode: "test",
-      offers: { sema: { "1": { ...branded, pharmacyId: "new-pharmacy" } } },
-    }),
-  );
   const original = { ...payment, plan_id: "1" };
   mocks.getPayment.mockResolvedValue(original);
   mocks.visit.mockImplementationOnce(async (_order, _mode, loadContact) => loadContact());
@@ -1031,20 +928,10 @@ it("continues a frozen branded order and never switches an older order to a newl
 
   mocks.visit.mockResolvedValueOnce({ status: "created", formLink });
   expect((await intake()).result).toEqual({ state: "ready", url: formLink });
-  vi.stubEnv(
-    "BELUGA_CHECKOUT_CATALOG",
-    JSON.stringify({
-      mode: "test",
-      monthlyOffers: {
-        "8b0d8fd1-872b-42bf-ae98-c63557693243": {
-          ...branded,
-          med: "sema",
-          pharmacyId: "new-pharmacy",
-        },
-      },
-      previousOffers: { sema: { "1": { ...offer, pharmacyId: "verified-legacy-pharmacy" } } },
-    }),
-  );
+  mocks.getPayment.mockResolvedValue({
+    ...original,
+    checkout_offer: { ...offer, pharmacyId: "verified-legacy-pharmacy" },
+  });
   mocks.visit.mockImplementationOnce(async (_order, _mode, loadContact) => {
     expect(await loadContact()).toMatchObject({ ...offer, pharmacyId: "verified-legacy-pharmacy" });
     return { status: "created", formLink };
@@ -1296,3 +1183,19 @@ it.each(["uncertain", "retry_exhausted", "timeout"])(
     expect(mocks.visit).toHaveBeenCalledTimes(1);
   },
 );
+
+it.each([
+  ...["sema", "tirz", "trt_inj", "nad", "tadalafil", "sildenafil", "estradiol", "enclo"].map(
+    (med) => ({ med }),
+  ),
+  ...["3", "6", "12"].map((plan) => ({ plan })),
+])("refuses an inactive selection %o even with a valid monthly offer", async (selection) => {
+  const data = { ...brandedRequest(), ...selection, review: reviewFor(34900) };
+  expect(
+    (await request(() => handlers.getCheckoutQuote_createServerFn_handler({ data }))).error,
+  ).toBeTruthy();
+  expect(
+    (await request(() => handlers.startCheckout_createServerFn_handler({ data }))).error,
+  ).toBeTruthy();
+  expect(mocks.begin).not.toHaveBeenCalled();
+});

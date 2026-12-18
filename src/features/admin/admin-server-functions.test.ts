@@ -424,7 +424,10 @@ describe("direct admin server functions", () => {
     fixture.role = { ...none, delete_leads: true, view_pricing: true };
     expect((await call("authorizeLeadExport")).error).toBeTruthy();
     expect(outcome(await call("deleteFunnelLeads")).deleted).toBe(1);
-    expect(outcome(await call("adminListPricing")).authenticated).toBe(true);
+    const pricing = outcome(await call("adminListPricing"));
+    expect(pricing.authenticated).toBe(true);
+    expect(pricing).toHaveProperty("monthly");
+    expect(pricing).not.toHaveProperty("rows");
     expect(outcome(await call("adminUpdatePricing")).ok).toBe(false);
     expect((await call("adminUpdateBrandedPrice")).error).toBeTruthy();
   });

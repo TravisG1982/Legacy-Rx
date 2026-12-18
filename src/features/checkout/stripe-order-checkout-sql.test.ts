@@ -2,7 +2,14 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { tphMonthlyOffer } from "@/features/catalog/tph-monthly.server";
+import { monthlyListings } from "@/features/catalog/monthly-plans.server";
+import { refundPolicyVersion } from "./refund-policy";
+import { brandedProviderOffer } from "./beluga-checkout.server";
+import {
+  initialOffers,
+  tphMonthlyOffer,
+  tphMonthlyPriceIds,
+} from "@/features/catalog/tph-monthly.server";
 import { belugaStateCodes } from "@/features/catalog/beluga-states";
 import { buildBelugaIntake } from "@/integrations/beluga/beluga-api.server";
 import { requiresSyncVisit } from "@/integrations/beluga/beluga-booking.server";
@@ -1468,6 +1475,29 @@ it("maps every seeded monthly price to a distinct TPH Favorite and reserves the 
     amount_cents: number;
   }>("select id, product, strength, amount_cents from branded_monthly_prices order by id");
   expect(rows).toHaveLength(22);
+  const active = monthlyListings(rows);
+  expect(active.map((plan) => plan.rates.map((r) => [r.strength, r.amountCents]))).toEqual([
+    [["0.25 mg", 34900]],
+    [["1.5 mg", 29900]],
+    [["2.5 mg", 44900]],
+    [["0.8 mg", 29900]],
+  ]);
+  const listings = monthlyListings(
+    rows,
+    tphMonthlyPriceIds.map((id) => tphMonthlyOffer(id)!),
+  );
+  expect(listings.map((plan) => [plan.id, plan.rates.length])).toEqual([
+    ["wegovy-injection", 6],
+    ["wegovy-tablet", 4],
+    ["zepbound-injection", 6],
+    ["foundayo-tablet", 6],
+  ]);
+  for (const plan of listings) {
+    for (const rate of plan.rates) {
+      const row = rows.find((row) => row.id === plan.id + "-" + rate.strength.split(" ")[0]);
+      expect(row).toMatchObject({ strength: rate.strength, amount_cents: rate.amountCents });
+    }
+  }
   const ids = new Set<string>();
   const states = Object.values(belugaStateCodes).sort();
   expect(states).toHaveLength(51);
@@ -1548,6 +1578,89 @@ it("maps every seeded monthly price to a distinct TPH Favorite and reserves the 
   }
 });
 
+it.each(initialOffers)(
+  "keeps $priceId consistent through payment, Owner cancellation, refund and replay",
+  async (initial) => {
+    await db.exec("begin");
+    try {
+      const offer = brandedProviderOffer.parse(initial);
+      const price = (
+        await db.query<{ amount_cents: number; product: string; strength: string }>(
+          "select amount_cents, product, strength from branded_monthly_prices where id=$1",
+          [offer.priceId],
+        )
+      ).rows[0]!;
+      const amount = price.amount_cents;
+      const { rows } = await db.query<{ id: string }>(
+        `select reserve_branded_stripe_checkout($1,'qa@example.test','test',$2,$3,'branded',$4,$5,
+          'https://example.test/status',$6) id`,
+        [USER, ACCOUNT, "initial-" + offer.priceId, offer.priceId, amount, offer],
+      );
+      const order = rows[0]!.id;
+      const masterId = "legacyrx_" + order;
+      const intent = "pi_" + order;
+      const overview = async () =>
+        (
+          await db.query(
+            `select environment, product_name, payment_status, refund_status, refunded_amount_cents
+         from order_fulfillment_overviews where id=$1`,
+            [order],
+          )
+        ).rows[0];
+
+      expect(await acceptPolicy(order, { amount, version: refundPolicyVersion })).toBe(true);
+      expect(await apply(order, { amount })).toBe("applied");
+      expect(await overview()).toMatchObject({
+        environment: "stripe_test",
+        product_name: price.product + " " + price.strength,
+        payment_status: "paid",
+      });
+      await db.query(
+        "insert into beluga_visits(master_id,environment,order_id,creation_status,beluga_created_at) values($1,'test',$2,'created',now())",
+        [masterId, order],
+      );
+      const owner = crypto.randomUUID();
+      await db.query(
+        "insert into auth.users(id,email,email_confirmed_at) values($1,'tester@example.test',now())",
+        [owner],
+      );
+      await db.query("insert into admin_roles(user_id,role) values($1,'owner')", [owner]);
+      const claim = await db.query(
+        "select claim_beluga_cancellation('test',$1,$2,$3,true) result",
+        [owner, order, ACCOUNT],
+      );
+      expect(claim.rows).toEqual([{ result: { state: "claimed", masterId } }]);
+      await db.query("select save_beluga_cancellation('test',$1,$2,$3,$4,'canceled',false)", [
+        ACCOUNT,
+        owner,
+        order,
+        masterId,
+      ]);
+      const check = () =>
+        reconcile(order, masterId, "canceled", "verified", ACCOUNT, intent, amount);
+      expect(await check()).toBe("refund");
+      await db.query("select save_stripe_order_refund($1,$2,'test',$3,$4,'usd',$5,'succeeded')", [
+        order,
+        ACCOUNT,
+        intent,
+        amount,
+        "re_" + order,
+      ]);
+      await receiveBeluga("test", { masterId, event: "CONSULT_CANCELED" });
+      await apply(order, { amount });
+      expect(await check()).toBe("refunded");
+      expect(await overview()).toMatchObject({
+        environment: "stripe_test",
+        payment_status: "refunded",
+        refund_status: "succeeded",
+        refunded_amount_cents: amount,
+      });
+    } finally {
+      await db.exec("rollback");
+    }
+  },
+);
+
 it("audits owner price changes, rejects stale quotes and preserves an existing amount and provider mapping", async () => {
   const owner = "566b2844-06ed-4816-9584-98c691206374";
   const priceId = "wegovy-injection-0.25";
@@ -1570,7 +1683,7 @@ it("audits owner price changes, rejects stale quotes and preserves an existing a
     ]);
   const reserveBrand = (key: string, expected: number, terms = offer) =>
     db.query<{ id: string }>(
-      `select reserve_branded_stripe_checkout($1,'qa@example.test','test',$2,$3,'sema',$4,$5,
+      `select reserve_branded_stripe_checkout($1,'qa@example.test','test',$2,$3,'branded',$4,$5,
       'https://example.test/status',$6) as id`,
       [USER, ACCOUNT, key, priceId, expected, terms],
     );
@@ -1582,6 +1695,11 @@ it("audits owner price changes, rejects stale quotes and preserves an existing a
     version: 1,
     amount_cents: 35900,
   });
+  const updated = await db.query<{ id: string; amount_cents: number }>(
+    "select id, amount_cents from branded_monthly_prices",
+  );
+  expect(monthlyListings(updated.rows)[0].rates.map((r) => r.amountCents)).toEqual([35900]);
+  expect(updated.rows.find((row) => row.id === "wegovy-injection-0.5")?.amount_cents).toBe(34900);
   await update(owner, 0, 35900);
   await expect(update(owner, 0, 36900)).rejects.toThrow(/Price changed/);
   await expect(reserveBrand("brand-price-second", 34900)).rejects.toThrow(/quote changed/);

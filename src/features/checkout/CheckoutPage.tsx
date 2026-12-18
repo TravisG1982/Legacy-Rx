@@ -4,10 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import { FunnelShell } from "@/components/layout/FunnelShell";
 import { LoadingState } from "@/components/PageLoading";
 import { Skeleton } from "@/components/ui/skeleton";
-import { readFunnel } from "@/features/assessment/funnel-store";
-import { useSessionUserId } from "@/features/auth/use-session-user-id";
-import type { Plan } from "@/features/catalog/legacyrx-data";
-import { checkoutSelection, type CheckoutMed } from "@/features/catalog/checkout-med";
+import { guestCheckoutEmail } from "@/features/assessment/plan-preference";
+import { useSessionUser } from "@/features/auth/use-session-user-id";
+import { checkoutSelection } from "@/features/catalog/checkout-med";
 import { orderMoney } from "@/features/orders/order-progress";
 import { getCheckoutQuote, startCheckout } from "./checkout.functions";
 import { checkoutAssessmentRequired, checkoutStateUnavailable } from "./checkout-offer";
@@ -34,24 +33,29 @@ export function CheckoutPending() {
 export function CheckoutPage() {
   const { med } = route.useParams();
   const { offer: offerId } = route.useSearch();
-  const userId = useSessionUserId();
+  const user = useSessionUser();
+  const userId = user && user.id;
   if (userId === undefined) return <CheckoutPending />;
-  const funnel = readFunnel();
-  const selection = checkoutSelection(med, offerId, funnel.plan);
+  const selection = checkoutSelection(med, offerId);
   if (!selection)
     return (
       <FunnelShell pct={90}>
-        <p className="qsub">Unknown treatment.</p>
+        <p className="qsub">
+          This treatment is unavailable.{" "}
+          <Link to="/qualify" search={{}}>
+            Choose a plan
+          </Link>
+        </p>
       </FunnelShell>
     );
-  const email = funnel.contact?.email;
+  // Signed-in monthly checkout uses the verified account, never a previous funnel draft.
+  const email = user ? user.email : guestCheckoutEmail();
   return (
     <PaymentForm
       key={[userId, med, selection.plan, email, offerId].join(":")}
       {...selection}
       guest={userId === null}
       email={email}
-      offerId={offerId}
     />
   );
 }
@@ -65,11 +69,11 @@ function PaymentForm({
   offerId,
 }: {
   guest: boolean;
-  med: CheckoutMed;
-  plan: Plan["id"];
+  med: "branded";
+  plan: "1";
   label: string;
   email?: string;
-  offerId?: string;
+  offerId: string;
 }) {
   const start = useServerFn(startCheckout);
   const redirect = useCheckoutRedirect();
@@ -130,7 +134,7 @@ function PaymentForm({
     <FunnelShell pct={90} wide title="Pay for your order">
       <p className="qsub mb-4 min-h-[3.2em] sm:min-h-[1.6em]" aria-live="polite">
         {quote
-          ? `${quote.productName} · ${label} · ${orderMoney.format(quote.amountCents / 100)}`
+          ? `${quote.sandbox ? "Sandbox · " : ""}${quote.productName} · ${label} · ${orderMoney.format(quote.amountCents / 100)}`
           : email && !error
             ? "Loading checkout amount…"
             : ""}
@@ -140,7 +144,7 @@ function PaymentForm({
           Already have an account?{" "}
           <a
             className="underline"
-            href={`/auth?next=${encodeURIComponent(`/checkout/${med}${offerId ? `?offer=${offerId}` : ""}`)}`}
+            href={`/auth?next=${encodeURIComponent(`/checkout/${med}?offer=${offerId}`)}`}
           >
             Sign in
           </a>
