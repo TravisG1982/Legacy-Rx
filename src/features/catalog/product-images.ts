@@ -1,6 +1,4 @@
 import type { MedKey } from "./legacyrx-data";
-import semaVial from "@/assets/semaglutide-vial.webp";
-import tirzVial from "@/assets/tirzepatide-vial.webp";
 import trtInj from "@/assets/products/trt_inj.jpg";
 import trtCream from "@/assets/products/trt_cream.jpg";
 import enclo from "@/assets/products/enclo.jpg";
@@ -11,10 +9,8 @@ import skinCream from "@/assets/products/skin_cream.jpg";
 import sildenafil from "@/assets/products/sildenafil.jpg";
 import tadalafil from "@/assets/products/tadalafil.jpg";
 
-/** Labeled product photo for each medication. */
+/** Labeled product photo for inactive programs. */
 export const PRODUCT_IMAGES: Record<MedKey, string> = {
-  sema: semaVial,
-  tirz: tirzVial,
   trt_inj: trtInj,
   trt_cream: trtCream,
   enclo,

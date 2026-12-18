@@ -3,7 +3,6 @@ import { Link } from "@tanstack/react-router";
 import { Wordmark } from "../Brand";
 import { LoadingState } from "../PageLoading";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useFromPrices } from "@/features/catalog/use-live-prices";
 
 export function FunnelShell({
   pct,
@@ -69,16 +68,9 @@ export function FunnelLoading({ label }: { label: string }) {
 }
 
 function FunnelProgress({ pct }: { pct: number }) {
-  const { semaText } = useFromPrices();
   return (
-    <>
-      <div className="offer-banner">
-        <span className="pill">FLAT PRICING</span>
-        From {semaText}/mo · Free shipping
-      </div>
-      <div className="funnel-progress">
-        <div style={{ width: `${pct}%` }} />
-      </div>
-    </>
+    <div className="funnel-progress">
+      <div style={{ width: `${pct}%` }} />
+    </div>
   );
 }

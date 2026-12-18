@@ -6,19 +6,6 @@ import { orderStatusMessage } from "@/features/orders/order-status";
 
 const TOPICS = [
   {
-    id: "categories",
-    label: "What product categories can I browse?",
-    answer:
-      "Browse the categories below to learn what LegacyRX offers. A category is not a personal treatment recommendation. A licensed clinician makes any treatment decision.",
-    links: [
-      ["Medications", "/medications"],
-      ["Men's health", "/mens-health"],
-      ["Women's HRT", "/womens-hrt"],
-      ["Anti-aging", "/anti-aging"],
-      ["Sexual health", "/sexual-health"],
-    ],
-  },
-  {
     id: "products",
     label: "Where can I read about products?",
     answer:
@@ -101,7 +88,7 @@ type TopicId = (typeof TOPICS)[number]["id"];
 export function OrderHelp({ orderNumbers }: { orderNumbers?: readonly string[] }) {
   const loadStatus = useServerFn(getMyOrderStatus);
   const [open, setOpen] = useState(false);
-  const [topicId, setTopicId] = useState<TopicId>("categories");
+  const [topicId, setTopicId] = useState<TopicId>("products");
   const [orderNumber, setOrderNumber] = useState("");
   const [statusAnswer, setStatusAnswer] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -140,8 +127,12 @@ export function OrderHelp({ orderNumbers }: { orderNumbers?: readonly string[] }
         <div className="order-help-box" id="order-help-panel">
           <div className="order-help-head">
             <div>
-              <h2 id="order-help-title" className="order-help-title">Quick answers</h2>
-              <p className="order-help-sub">Ready-made answers to common questions. This is not a chat.</p>
+              <h2 id="order-help-title" className="order-help-title">
+                Quick answers
+              </h2>
+              <p className="order-help-sub">
+                Ready-made answers to common questions. This is not a chat.
+              </p>
             </div>
             <button
               type="button"

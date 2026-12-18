@@ -35,6 +35,7 @@ describe("Supabase Auth return route", () => {
   });
 
   it.each([
+    "/qualify",
     "/admin",
     "/admin/orders",
     "/admin/leads",
@@ -59,8 +60,18 @@ describe("Supabase Auth return route", () => {
     expect(consumeAuthReturn(otherDevice)).toBe("/account");
   });
   it.each([
+    "/checkout/trt_inj",
+    "/checkout/nad",
+    "/checkout/sildenafil",
     "/checkout/sema",
+    "/checkout/tirz",
     "/checkout/sema?offer=8b0d8fd1-872b-42bf-ae98-c63557693243",
+  ])("rejects a retired checkout return at %s", (route) => {
+    const tab = storage();
+    prepareAuthReturn(`?next=${encodeURIComponent(route)}`, "", tab);
+    expect(consumeAuthReturn(tab)).toBe("/account");
+  });
+  it.each([
     "/checkout/branded?offer=8b0d8fd1-872b-42bf-ae98-c63557693243",
     "/checkout/result?order=08c023a5-852b-4f22-b42e-fa5f19f081ec",
   ])("returns to the same checkout after authentication at %s", (route) => {

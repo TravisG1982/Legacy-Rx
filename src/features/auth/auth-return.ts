@@ -1,5 +1,3 @@
-import { isMedKey, type MedKey } from "@/features/catalog/legacyrx-data";
-import { isCheckoutMed, type CheckoutMed } from "@/features/catalog/checkout-med";
 import { isAdminSectionPath, type AdminSectionPath } from "@/features/admin/admin-navigation";
 import { checkoutOfferId } from "@/features/checkout/checkout-offer";
 
@@ -21,10 +19,10 @@ export function accountSignInPath(pathname: string): string {
 export type AuthReturnRoute =
   | "/admin"
   | AdminSectionPath
+  | "/qualify"
   | "/account"
   | typeof accountSettingsPath
-  | `/checkout/${MedKey}`
-  | `/checkout/${CheckoutMed}?offer=${string}`
+  | `/checkout/branded?offer=${string}`
   | `/checkout/result?order=${string}`;
 
 export function authRedirectUrl(origin: string): string {
@@ -32,10 +30,9 @@ export function authRedirectUrl(origin: string): string {
 }
 
 export function allowedAuthReturn(value: string | null): AuthReturnRoute {
-  const med = value?.match(/^\/checkout\/([a-z_]+)$/)?.[1];
-  if (med && isMedKey(med)) return `/checkout/${med}`;
+  if (value === "/qualify") return value;
   const explicit = value?.match(/^\/checkout\/([a-z_]+)\?offer=([0-9a-f-]{36})$/);
-  if (explicit && isCheckoutMed(explicit[1]) && checkoutOfferId.safeParse(explicit[2]).success) {
+  if (explicit && explicit[1] === "branded" && checkoutOfferId.safeParse(explicit[2]).success) {
     return `/checkout/${explicit[1]}?offer=${explicit[2]}`;
   }
   const order = value?.match(/^\/checkout\/result\?order=([0-9a-f-]{36})$/i)?.[1];

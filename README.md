@@ -1,6 +1,6 @@
 # LegacyRX
 
-LegacyRX is a TanStack Start application with a React frontend and Supabase for authentication and persistence. FuseHealth serves the existing public checkout. Stripe and Beluga support the staged replacement.
+LegacyRX is a TanStack Start application with a React frontend and Supabase for authentication and persistence. The monthly weight-loss flow uses Stripe and Beluga. FuseHealth is disconnected from new orders. Historical orders and their signed webhook are retained until the final cutover.
 
 ## Source layout
 
@@ -18,10 +18,8 @@ Keep server-only modules in `*.server.ts` and TanStack server functions in `*.fu
 ## Checkout deployment
 
 - Use [`.env.example`](.env.example) for the current configuration. Stripe derives its mode from `STRIPE_SECRET_KEY`. Configure `STRIPE_WEBHOOK_SECRET` for `/api/public/webhooks/stripe` in that same mode and set `STRIPE_RETURN_ORIGIN` to the exact application origin.
-- For QA, use a Stripe Sandbox key, the verified `STRIPE_TEST_ALLOWED_EMAIL`, the Beluga staging credential and a test catalog and receiver. Run Sandbox cancellations and refunds under **Admin → Orders → Stripe Sandbox orders** with MFA and refund permission.
-- Verify the live Stripe connection, Beluga production credential, live catalog and live receiver together in a controlled release environment. Deploy that configuration publicly only at the approved cutover. Available live offers switch to Stripe when this configuration is active.
-- Enable catalog offers with a branded `priceId` after deploying the application that supports them. Restore the earlier catalog configuration before rolling back to an application version from before branded pricing.
-- Before replacing a configured med and plan, review paid orders that still need an intake. Keep their verified previous pharmacy and patient preference under `previousOffers` in the same-mode checkout catalog and verify that an older paid order can continue.
+- For QA use the verified account at `STRIPE_TEST_ALLOWED_EMAIL` with Stripe Sandbox, `BELUGA_STAGING_API_KEY` and `BELUGA_WEBHOOK_MODE=test`. Configure the matching receiver for webhook tests. Only the verified QA account can start a test payment.
+- Live checkout is off by default. Leave `STRIPE_LIVE_CHECKOUT_ENABLED=false` until the initial charge, consent for a changed price and fulfillment safeguards are approved and implemented (#28). At cutover (#16) verify the Stripe account and webhook, production Beluga key, live receiver and refund activation in a controlled release. Enable new live checkouts only after approval. Switching this flag off stops new live checkouts and retries through the app. Reconcile open Stripe sessions separately. Keep receiving payment and clinical events.
 - See [day-one Stripe reconciliation](STRIPE_RECONCILIATION.md) for the order references export and the Stripe report columns used for accounting.
 
 ### Refunds and cancellations
@@ -32,12 +30,18 @@ Keep server-only modules in `*.server.ts` and TanStack server functions in `*.fu
 - At the approved #16 cutover, verify the LegacyRX Stripe account ID and matching production Beluga configuration. Before the first live payment, enable the single row in `public.live_refund_activation` for that account via a privileged database session. Verify that `public.refund_actions_enabled` returns true in live mode only for that account. Live manual actions require an Owner with MFA.
 - To pause new refund actions, set that row's `enabled` to false. This does not stop Checkout or undo requests already sent. Pause new sales separately if needed. Keep receiving signed receipts, reconcile in-flight operations, and review payments and clinical events received during the pause. The queues do not backfill those events automatically.
 
+### Verifying the test release
+
+- Use the verified tester email configured above. An admin role grants dashboard access with MFA. It does not authorize a Sandbox payment by itself. Use synthetic details only.
+- Open an offer from the homepage and repeat from Get started. Verify the same medication, form, strength and price on the assessment, checkout, Stripe Sandbox and the Beluga Staging visit. Test the two forms of Wegovy separately.
+- Keep the Sandbox result link. Test orders appear under Sandbox in admin and stay out of customer order history and sales totals. Confirm a pre-consultation cancellation and its refund on a separate test order.
+- Old program links lead to the catalog. The assessment, checkout, pricing admin and public server functions do not offer FuseHealth. Preserve the old webhook and historical records during the transition. Remove the dormant adapter and its credentials in the separately approved cleanup after launch.
+
 ### Branded monthly checkout
 
-Assign a stable, opaque UUID under `monthlyOffers` in the server-only `BELUGA_CHECKOUT_CATALOG` for each approved first order. Start at `/qualify?med=branded&offer=<uuid>`. The selection survives assessment and sign-in. The application has no default dose. Each reservation retains the provider details, eligible states and the amount accepted from `branded_monthly_prices`. A change to coverage before payment requires a fresh quote. After payment, the server checks the latest assessment against the saved coverage before creating or retrying a visit. A monthly order without verifiable coverage requires support review. An existing visit can still be looked up by its original ID.
-
-- In Sandbox, configure the UUID with `med: "branded"`, `priceId`, a staging `pharmacyId` and one staging `patientPreference`. Test both an included and an excluded state by narrowing the `states` list.
-- At cutover, a live entry with only `priceId` resolves the [verified TPH Favorite](src/features/catalog/tph-monthly.server.ts). Optional `states` can only narrow the intersection of prescribing and shipping states. Older full live branded entries under `offers` or `monthlyOffers` require explicit states and an exact match to the Favorite.
+- The [TPH catalog](src/features/catalog/tph-monthly.server.ts) selects one initial offer per form for the current test. The public prices, assessment, checkout and visit all use the same selection. Each offer links a stable opaque ID to one of 22 editable rows in `branded_monthly_prices`. Changing an admin price never changes the medication. Keep a separate ID for each new offer.
+- Beluga Staging accepted four synthetic Texas visits with TPH pharmacy 271328. Readback matched the Medicine Id, name, strength, quantity, supply and refills for Wegovy injection 0.25 mg, Wegovy tablet 1.5 mg, Zepbound injection 2.5 mg and Foundayo tablet 0.8 mg. This verified intake creation only.
+- Keep the remaining strengths available in admin. Publish additional choices only with an explicit rule for selecting the initial charge. An order retains its original amount, provider details and approved states. A visit already created can be reopened. If an older paid order has no saved offer and still needs a visit, send it for support review.
 - On December 17, 2026, all 22 first-order entries matched the LegacyRX Favorites fields for Medicine Id, medication, strength, quantity, refills and days. Each has visit type `weightloss` and zero refills. Use TPH pharmacy ID `271328` for these brands. Both Airtable state lists included all 50 states and DC for each ID.
 - Preserve the API parameters from Favorites. All tablets and the Wegovy 0.5 mg injection use 30 days. The other 11 injections use 28 days. Airtable shows 30 days throughout and different device labels for Wegovy HD and Zepbound KwikPen. Review any changes against both sources by Medicine Id before activation. The selection and price when the prescribed dose changes remain a separate checkout decision.
 

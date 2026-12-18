@@ -1,3 +1,4 @@
+import { PricingLink } from "./PricingLink";
 import { Link, useRouterState } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { useSessionUserId } from "@/features/auth/use-session-user-id";
@@ -6,7 +7,7 @@ import { LogoMark } from "../Brand";
 export function TrustBar() {
   return (
     <div className="trustbar">
-      🔒 HIPAA Compliant · Free Shipping · Cancel Anytime ·{" "}
+      🔒 HIPAA Compliant · Standard shipping included ·{" "}
       <strong>147,800+ patients treated · 4.8★ average rating</strong>
     </div>
   );
@@ -83,12 +84,7 @@ export function Header() {
           <Link to="/">Home</Link>
           <Link to="/how-it-works">How It Works</Link>
           <Link to="/medications">Weight Loss</Link>
-          <Link to="/mens-health">TRT</Link>
-          <Link to="/anti-aging">Anti-Aging</Link>
-          <Link to="/sexual-health">ED</Link>
-          <Link to="/" hash="pricing">
-            Pricing
-          </Link>
+          <PricingLink />
           <Link to="/faq">FAQ</Link>
           <Link to="/blog">Blog</Link>
           <Link to="/contact-us">Contact</Link>

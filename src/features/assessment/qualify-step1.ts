@@ -1,20 +1,16 @@
 import { toast } from "sonner";
 
-import { writeFunnel } from "./funnel-store";
-import { trackFunnelEvent } from "@/features/analytics/analytics";
-import { saveLeadNow } from "@/features/leads/lead-capture";
 import { dateOfBirthStatus } from "./date-of-birth";
 
-export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export type Step1Values = {
+type Step1Values = {
   state: string;
   firstName: string;
   lastName: string;
   email: string;
   phone: string;
-  age18: string | null;
-  dateOfBirth?: string;
+  dateOfBirth: string;
   onGlp1: string | null;
   emailConsent: boolean;
   emailMarketingConsent: boolean;
@@ -29,7 +25,6 @@ export type Step1Errors = Partial<
     | "lastName"
     | "email"
     | "phone"
-    | "age18"
     | "dateOfBirth"
     | "onGlp1"
     | "emailConsent",
@@ -45,11 +40,9 @@ const FIELD_ORDER: (keyof Step1Errors)[] = [
   "emailConsent",
   "phone",
   "dateOfBirth",
-  "age18",
   "onGlp1",
 ];
 
-/** Shared validation so /qualify and the promo landers never drift apart. */
 export function validateStep1Fields(v: Step1Values): Step1Errors {
   const e: Step1Errors = {};
   if (!v.state) e.state = "Please select your state.";
@@ -63,11 +56,9 @@ export function validateStep1Fields(v: Step1Values): Step1Errors {
   const digits = v.phone.replace(/\D/g, "");
   if (!digits) e.phone = "Phone number is required.";
   else if (digits.length !== 10) e.phone = "Enter a valid 10-digit US phone number.";
-  if (v.dateOfBirth !== undefined) {
-    const status = dateOfBirthStatus(v.dateOfBirth);
-    if (status === "invalid") e.dateOfBirth = "Enter a valid date of birth.";
-    if (status === "underage") e.dateOfBirth = "You must be 18 or older to continue.";
-  } else if (!v.age18) e.age18 = "Please answer this question.";
+  const status = dateOfBirthStatus(v.dateOfBirth);
+  if (status === "invalid") e.dateOfBirth = "Enter a valid date of birth.";
+  if (status === "underage") e.dateOfBirth = "You must be 18 or older to continue.";
   if (!v.onGlp1) e.onGlp1 = "Please answer this question.";
   if (!v.emailConsent)
     e.emailConsent = "Please acknowledge the emails needed for your assessment and order.";
@@ -88,53 +79,5 @@ export function focusFirstStep1Error(e: Step1Errors) {
       el.matches("input,select,button") ? el : el.querySelector("input,select,button")
     ) as HTMLElement | null;
     focusable?.focus({ preventScroll: true });
-  });
-}
-
-/** Persists the step-1 answers, records the lead and fires the Meta/GA event. */
-export function commitStep1(
-  v: Step1Values,
-  { formName = "qualify_step1_free_consultation", captureLead = true } = {},
-) {
-  writeFunnel({
-    contact: {
-      firstName: v.firstName.trim(),
-      lastName: v.lastName.trim(),
-      email: v.email.trim(),
-      phone: v.phone,
-      state: v.state,
-    },
-    answers: {
-      consentVersion: 2,
-      age18: v.age18,
-      onGlp1: v.onGlp1,
-      emailConsent: v.emailConsent,
-      emailMarketingConsent: v.emailMarketingConsent,
-      smsConsent: v.smsConsent,
-      smsMarketing: v.smsMarketing,
-    },
-    latestStep: 2,
-  });
-  trackFunnelEvent("CompleteRegistration", {
-    form_name: formName,
-    state: v.state,
-    has_email_consent: v.emailConsent,
-    has_sms_consent: v.smsConsent,
-    has_marketing_sms_consent: v.smsMarketing,
-    on_glp1: v.onGlp1,
-  });
-  if (captureLead) saveLeadNow({
-    firstName: v.firstName.trim(),
-    lastName: v.lastName.trim(),
-    email: v.email.trim(),
-    phone: v.phone,
-    state: v.state,
-    age18: v.age18,
-    onGlp1: v.onGlp1,
-    emailConsent: v.emailConsent,
-    emailMarketingConsent: v.emailMarketingConsent,
-    smsTransactionalConsent: v.smsConsent,
-    smsMarketingConsent: v.smsMarketing,
-    stage: "health_screen",
   });
 }
