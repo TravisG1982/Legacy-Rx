@@ -1,3 +1,5 @@
+import { fundsState } from "./stripe-funds.server";
+import { requireRefundActions } from "./refund-access.server";
 import type Stripe from "stripe";
 import { z } from "zod";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
@@ -15,29 +17,53 @@ const claimSchema = z.object({
 });
 
 const cents = z.number().int().min(0).max(2_147_483_647);
-export const sandboxCancellationState = z.enum([
+export const cancellationState = z.enum([
   "ready",
   "unavailable",
   "uncertain",
   "canceled",
   "resolved",
 ]);
-const sandboxPaymentSchema = z.object({
+const refundPaymentSchema = z.object({
   paymentIntent: z.string().nullable(),
+  authorizedCents: cents.nullish(),
   availableCents: cents,
   active: z.object({ id: z.string().uuid(), amountCents: cents, canClose: z.boolean() }).nullable(),
-  cancellation: sandboxCancellationState,
+  cancellation: cancellationState,
+  intakeExpiry: z.boolean().optional(),
+  reviewReason: z.enum(["pharmacy", "payment", "conflict", "unverified"]).nullish(),
+  expiryReview: z.enum(["pharmacy", "payment", "conflict", "unverified"]).optional(),
+  referralStatus: z
+    .enum([
+      "queued",
+      "unverified",
+      "conflict",
+      "payment",
+      "pharmacy",
+      "policy",
+      "processing",
+      "pending",
+      "succeeded",
+      "failed",
+    ])
+    .optional(),
   canResumeCancellationRefund: z.boolean(),
 });
 
-export async function loadAdminSandboxRefundPayment(orderId: string, accountId: string) {
-  const { data, error } = await supabaseAdmin.rpc("admin_sandbox_refund_payment", {
+export async function loadAdminRefundPayment(
+  orderId: string,
+  accountId: string,
+  mode: StripePaymentAccount["mode"],
+) {
+  const { data, error } = await supabaseAdmin.rpc("admin_refund_payment", {
+    p_mode: mode,
     p_order_id: orderId,
     p_account_id: accountId,
   });
-  if (error) throw new Error("Stripe Sandbox payment unavailable.");
-  const payment = sandboxPaymentSchema.parse(data);
+  if (error) throw new Error("Stripe payment unavailable.");
+  const payment = refundPaymentSchema.parse(data);
   if (
+    mode !== "test" ||
     !payment.paymentIntent ||
     payment.active ||
     payment.availableCents > 0 ||
@@ -59,13 +85,13 @@ export async function loadAdminSandboxRefundPayment(orderId: string, accountId: 
   };
 }
 
-function refundStatus(refund: Stripe.Refund) {
+export function refundStatus(refund: Stripe.Refund) {
   if (refund.status === "succeeded") return "succeeded";
   if (refund.status === "failed" || refund.status === "canceled") return "failed";
   return "pending";
 }
 
-async function findSandboxRefund(stripe: Stripe, paymentIntent: string, requestId: string) {
+async function findOrderRefund(stripe: Stripe, paymentIntent: string, requestId: string) {
   for await (const refund of stripe.refunds.list({ payment_intent: paymentIntent })) {
     if (refund.metadata?.["refund_request_id"] === requestId) return refund;
   }
@@ -86,6 +112,7 @@ export async function saveStripeOrderRefund(
     throw new Error("Stripe refund does not match the order.");
   }
   const receipt = {
+    p_mode: account.mode,
     p_order_id: orderId,
     p_account_id: account.accountId,
     p_payment_intent_id: paymentId,
@@ -95,18 +122,26 @@ export async function saveStripeOrderRefund(
     p_refund_status: refundStatus(refund),
   };
   const requestId = refund.metadata?.["refund_request_id"];
-  if (
-    requestId !== undefined &&
-    (account.mode !== "test" || !z.string().uuid().safeParse(requestId).success)
-  )
-    throw new Error("Stripe refund does not match a Sandbox request.");
+  const operationId = refund.metadata?.["operation_id"];
+  if (operationId !== undefined) {
+    if (requestId !== undefined || !z.string().uuid().safeParse(operationId).success)
+      throw new Error("Stripe refund does not match an automatic operation.");
+    const { error } = await supabaseAdmin.rpc("save_referral_refund", {
+      ...receipt,
+      p_operation_id: operationId,
+    });
+    if (error) throw new Error("Could not save the Stripe refund.");
+    return;
+  }
+  if (requestId !== undefined && !z.string().uuid().safeParse(requestId).success)
+    throw new Error("Stripe refund does not match an admin request.");
   const { error } = requestId
-    ? await supabaseAdmin.rpc("save_admin_sandbox_refund", { ...receipt, p_request_id: requestId })
-    : await supabaseAdmin.rpc("save_stripe_order_refund", { ...receipt, p_mode: account.mode });
+    ? await supabaseAdmin.rpc("save_admin_refund", { ...receipt, p_request_id: requestId })
+    : await supabaseAdmin.rpc("save_stripe_order_refund", receipt);
   if (error) throw new Error("Could not save the Stripe refund.");
 }
 
-export async function refundSandboxOrder(
+export async function refundOrderManually(
   account: StripePaymentAccount,
   input: {
     actorId: string;
@@ -116,10 +151,40 @@ export async function refundSandboxOrder(
     expectedAvailableCents: number;
   },
 ) {
-  if (account.mode !== "test") throw new Error("Stripe Sandbox is unavailable.");
+  await requireRefundActions(account);
   const { stripe, accountId } = account;
   const { actorId, orderId, requestId, amountCents, expectedAvailableCents } = input;
-  const { data, error } = await supabaseAdmin.rpc("claim_admin_sandbox_refund", {
+  const payment = await loadStripeOrderPayment(orderId, account.mode);
+  const intentId = payment.stripe_payment_intent_id;
+  if (
+    !intentId ||
+    payment.order_id !== orderId ||
+    payment.stripe_account_id !== accountId ||
+    payment.payment_status !== "paid"
+  )
+    throw new Error("Payment is unavailable.");
+  const intent = await stripe.paymentIntents.retrieve(intentId, { expand: ["latest_charge"] });
+  const charge = intent.latest_charge;
+  if (
+    fundsState(intent, account.mode, intentId, payment.amount_cents, "refund") !== "paid" ||
+    !charge ||
+    typeof charge === "string"
+  )
+    throw new Error("The payment is not fully captured.");
+  // Recover a previous request if Stripe moved money before its receipt arrived.
+  // A different balance never authorizes another POST.
+  if (
+    payment.amount_cents - charge.amount_refunded !== expectedAvailableCents ||
+    charge.refunded !== false
+  ) {
+    const existing = await findOrderRefund(stripe, intentId, requestId);
+    if (!existing || existing.amount !== amountCents)
+      throw new Error("Check the current Stripe balance.");
+    await saveStripeOrderRefund(account, orderId, existing);
+    return refundStatus(existing);
+  }
+  const { data, error } = await supabaseAdmin.rpc("claim_admin_refund", {
+    p_mode: account.mode,
     p_actor_id: actorId,
     p_order_id: orderId,
     p_account_id: accountId,
@@ -129,11 +194,13 @@ export async function refundSandboxOrder(
   });
   if (error) throw new Error("The refund could not be reserved. Refresh the order and try again.");
   const claim = claimSchema.parse(data);
+  if (claim.paymentIntent !== intentId) throw new Error("Stripe payment changed.");
   const metadata = { flow: CHECKOUT_FLOW, order_id: orderId, refund_request_id: requestId };
   let refund: Stripe.Refund | undefined;
   if (claim.refundId) {
     refund = await stripe.refunds.retrieve(claim.refundId);
   } else if (Date.now() - Date.parse(claim.createdAt) < STRIPE_WRITE_RETRY_MS) {
+    await requireRefundActions(account);
     try {
       refund = await stripe.refunds.create(
         { payment_intent: claim.paymentIntent, amount: amountCents, metadata },
@@ -141,10 +208,10 @@ export async function refundSandboxOrder(
       );
     } catch {
       // A POST can create a refund even when the response is lost or reports an error.
-      refund = await findSandboxRefund(stripe, claim.paymentIntent, requestId);
+      refund = await findOrderRefund(stripe, claim.paymentIntent, requestId);
     }
   } else {
-    refund = await findSandboxRefund(stripe, claim.paymentIntent, requestId);
+    refund = await findOrderRefund(stripe, claim.paymentIntent, requestId);
   }
   if (!refund || refund.metadata?.["refund_request_id"] !== requestId)
     throw new Error(
@@ -154,26 +221,27 @@ export async function refundSandboxOrder(
   return refundStatus(refund);
 }
 
-export async function closeReviewedSandboxRefund(
+export async function closeReviewedRefund(
   account: StripePaymentAccount,
   { actorId, orderId, requestId }: { actorId: string; orderId: string; requestId: string },
 ) {
-  if (account.mode !== "test") throw new Error("Stripe Sandbox is unavailable.");
+  await requireRefundActions(account);
   const { stripe, accountId } = account;
-  const { active, paymentIntent } = await loadAdminSandboxRefundPayment(orderId, accountId);
+  const { active, paymentIntent } = await loadAdminRefundPayment(orderId, accountId, account.mode);
   if (active?.id !== requestId || !active.canClose) {
     throw new Error("This refund request is no longer eligible to close.");
   }
-  if (!paymentIntent) throw new Error("Stripe Sandbox payment unavailable.");
+  if (!paymentIntent) throw new Error("Stripe payment unavailable.");
 
-  const refund = await findSandboxRefund(stripe, paymentIntent, requestId);
+  const refund = await findOrderRefund(stripe, paymentIntent, requestId);
   if (refund) {
     await saveStripeOrderRefund(account, orderId, refund);
     return refundStatus(refund);
   }
 
   // Staff confirmed the outcome in Stripe. The lookup alone is not proof that a POST failed.
-  const { error } = await supabaseAdmin.rpc("close_admin_sandbox_refund", {
+  const { error } = await supabaseAdmin.rpc("close_admin_refund", {
+    p_mode: account.mode,
     p_actor_id: actorId,
     p_order_id: orderId,
     p_account_id: accountId,
@@ -185,7 +253,8 @@ export async function closeReviewedSandboxRefund(
 
 /** The caller authorizes the refund. This operation only accepts the order's confirmed full payment. */
 export async function refundStripeOrder(account: StripePaymentAccount, orderId: string) {
-  const { stripe, accountId, mode } = account;
+  await requireRefundActions(account);
+  const { accountId, mode } = account;
   const { error } = await supabaseAdmin.rpc("claim_stripe_order_refund", {
     p_order_id: orderId,
     p_account_id: accountId,
@@ -193,7 +262,16 @@ export async function refundStripeOrder(account: StripePaymentAccount, orderId: 
   });
   if (error) throw new Error("Only a confirmed payment can be refunded.");
 
+  return completeClaimedFullRefund(account, orderId);
+}
+
+// Cancellation reconciliation claims the same operation inside its database transaction.
+export async function completeClaimedFullRefund(account: StripePaymentAccount, orderId: string) {
+  await requireRefundActions(account);
+  const { stripe, mode } = account;
   const payment = await loadStripeOrderPayment(orderId, mode);
+  if (payment.stripe_account_id !== account.accountId)
+    throw new Error("Stripe account does not match the order.");
   if (payment.payment_status === "refunded") return "succeeded";
   if (payment.refund_status === "succeeded" || payment.refund_status === "failed")
     return payment.refund_status;
@@ -209,6 +287,7 @@ export async function refundStripeOrder(account: StripePaymentAccount, orderId: 
       if (
         existing.metadata?.["flow"] === CHECKOUT_FLOW &&
         existing.metadata?.["order_id"] === orderId &&
+        !existing.metadata?.["operation_id"] &&
         !existing.metadata?.["refund_request_id"]
       ) {
         refund = existing;

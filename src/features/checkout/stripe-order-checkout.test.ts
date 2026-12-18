@@ -1,3 +1,4 @@
+import { refundPolicyVersion, type CheckoutReview } from "./refund-policy";
 import type Stripe from "stripe";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MEDS } from "@/features/catalog/legacyrx-data";
@@ -13,9 +14,9 @@ import {
   startStripeOrderCheckout,
 } from "./stripe-order-checkout.server";
 import {
-  closeReviewedSandboxRefund,
-  loadAdminSandboxRefundPayment,
-  refundSandboxOrder,
+  closeReviewedRefund,
+  loadAdminRefundPayment,
+  refundOrderManually,
   refundStripeOrder,
 } from "./stripe-order-refunds.server";
 import { activeStripeCheckout } from "./stripe-checkout-config.server";
@@ -27,6 +28,7 @@ const mock = vi.hoisted(() => ({
   retrieve: vi.fn(),
   refund: vi.fn(),
   retrieveRefund: vi.fn(),
+  readIntent: vi.fn(),
   listRefunds: vi.fn(),
   assessmentKey: vi.fn(),
   contact: vi.fn(),
@@ -46,6 +48,7 @@ const origin = "https://example.test";
 const total = MEDS.sema.plans[0]!.total;
 const stripe = {
   checkout: { sessions: { create: mock.create, retrieve: mock.retrieve } },
+  paymentIntents: { retrieve: mock.readIntent },
   refunds: { create: mock.refund, list: mock.listRefunds, retrieve: mock.retrieveRefund },
 } as unknown as Stripe;
 const account = { stripe, accountId, origin, mode: "test" as const };
@@ -60,7 +63,15 @@ const session = {
   currency: "usd",
   url: "https://checkout.stripe.com/example",
 };
+const reviewFor = (quotedAmount: number): CheckoutReview => ({
+  accepted: true,
+  version: refundPolicyVersion,
+  quotedAmount,
+});
 const row = {
+  refund_policy_accepted_at: "2026-12-17T12:00:00Z",
+  refund_policy_version: refundPolicyVersion,
+  consultation_fee_cents: 4900,
   order_id: orderId,
   checkout_key: "assessment-stable-key",
   checkout_offer: null,
@@ -84,6 +95,11 @@ const row = {
   },
 };
 const payment = { ...row, ...row.orders };
+const noReceipt = {
+  refund_policy_accepted_at: null,
+  refund_policy_version: null,
+  consultation_fee_cents: null,
+};
 
 function mockOrderPayment(data: unknown) {
   const query = {
@@ -128,12 +144,28 @@ it("rejects a live key at the test checkout entry", async () => {
   expect(mock.rpc).not.toHaveBeenCalled();
 });
 
+it("rejects a changed legacy total before reserving or recording consent", async () => {
+  await expect(
+    startStripeOrderCheckout(account, {
+      userId,
+      email: "qa@example.test",
+      med: "sema",
+      plan: "3",
+      review: reviewFor(session.amount_total - 1),
+      resultPath: "/checkout/result",
+    }),
+  ).rejects.toThrow();
+  expect(mock.rpc).not.toHaveBeenCalled();
+  expect(mock.create).not.toHaveBeenCalled();
+});
+
 it("uses one payment path in both modes with a server price and no patient or medication details in Stripe", async () => {
   const input = {
     userId,
     email: "qa@example.test",
     med: "sema" as const,
     plan: "3",
+    review: reviewFor(session.amount_total),
     resultPath: "/checkout/result",
   };
   expect(await startStripeOrderCheckout(account, input)).toBe(session.url);
@@ -211,15 +243,134 @@ function monthlyCheckout() {
       med,
       plan: "1",
       resultPath: "/checkout/result",
-      branded: { expectedAmount, offer },
+      review: reviewFor(expectedAmount),
+      branded: offer,
     },
     reserved: { ...reserved, ...reserved.orders },
   };
 }
 
+it("saves the disclosed fee before creating a branded session without adding it to the charge", async () => {
+  const { input, reserved } = monthlyCheckout();
+  mockOrderPayment({ ...reserved, ...noReceipt });
+  mock.rpc.mockResolvedValueOnce({ data: orderId }).mockResolvedValueOnce({ data: true });
+  await expect(startStripeOrderCheckout(account, input)).resolves.toBe(session.url);
+  expect(mock.rpc).toHaveBeenNthCalledWith(2, "accept_checkout_refund_policy", {
+    p_order_id: orderId,
+    p_mode: "test",
+    p_account_id: accountId,
+    p_amount_cents: 29900,
+    p_version: refundPolicyVersion,
+    p_consultation_fee_cents: 4900,
+  });
+  expect(mock.rpc.mock.invocationCallOrder[1]).toBeLessThan(
+    mock.create.mock.invocationCallOrder[0]!,
+  );
+  expect(mock.create.mock.calls[0]![0].line_items).toEqual([
+    expect.objectContaining({
+      quantity: 1,
+      price_data: expect.objectContaining({ unit_amount: 29900 }),
+    }),
+  ]);
+});
+
+it.each([{ data: false }, { data: null }, { data: true, error: new Error("database") }])(
+  "keeps payment closed if the acknowledgement could not be saved (%j)",
+  async (response) => {
+    const { input, reserved } = monthlyCheckout();
+    mockOrderPayment({ ...reserved, ...noReceipt });
+    mock.rpc.mockResolvedValueOnce({ data: orderId }).mockResolvedValueOnce(response);
+    await expect(startStripeOrderCheckout(account, input)).rejects.toThrow(/policy/);
+    expect(mock.create).not.toHaveBeenCalled();
+  },
+);
+
+it("never uses resume to bypass a missing, partial or outdated receipt", async () => {
+  for (const receipt of [
+    noReceipt,
+    { refund_policy_accepted_at: null },
+    { refund_policy_version: "old" },
+    { consultation_fee_cents: 5000 },
+  ]) {
+    for (const stripe_session_id of [null, session.id]) {
+      const pending = { ...payment, ...receipt, stripe_session_id };
+      await expect(openStripeOrderCheckout(account, pending)).rejects.toThrow();
+      await expect(
+        openStripeOrderCheckout(account, pending, undefined, reviewFor(29900)),
+      ).rejects.toThrow();
+    }
+  }
+  expect(mock.rpc).not.toHaveBeenCalled();
+  expect(mock.create).not.toHaveBeenCalled();
+  expect(mock.retrieve).not.toHaveBeenCalled();
+});
+
+it("requires a valid review on retry after a reservation was saved without a Session", async () => {
+  const pending = { ...payment, ...noReceipt };
+  const review = reviewFor(session.amount_total);
+  for (const invalid of [
+    { ...review, accepted: false },
+    { ...review, version: "old" },
+  ]) {
+    await expect(
+      openStripeOrderCheckout(account, pending, undefined, invalid as CheckoutReview),
+    ).rejects.toThrow();
+  }
+  expect(mock.rpc).not.toHaveBeenCalled();
+  expect(mock.create).not.toHaveBeenCalled();
+  mock.rpc.mockResolvedValueOnce({ data: true });
+  await expect(openStripeOrderCheckout(account, pending, undefined, review)).resolves.toBe(
+    session.url,
+  );
+  expect(mock.rpc).toHaveBeenNthCalledWith(
+    1,
+    "accept_checkout_refund_policy",
+    expect.objectContaining({
+      p_order_id: orderId,
+      p_amount_cents: session.amount_total,
+      p_consultation_fee_cents: 4900,
+    }),
+  );
+  expect(mock.create).toHaveBeenCalledTimes(1);
+});
+
+it("only records an explicit review for an open, matching pre-policy session", async () => {
+  const pending = { ...payment, ...noReceipt, stripe_session_id: session.id };
+  const resume = () =>
+    openStripeOrderCheckout(account, pending, undefined, reviewFor(session.amount_total));
+  mock.retrieve.mockResolvedValueOnce({ ...session, status: "complete" });
+  await expect(resume()).resolves.toContain("/checkout/result");
+  mock.retrieve.mockResolvedValueOnce({ ...session, amount_total: 1 });
+  await expect(resume()).rejects.toThrow(/match/);
+  expect(mock.rpc).not.toHaveBeenCalled();
+  mock.rpc.mockResolvedValueOnce({ data: false });
+  await expect(resume()).rejects.toThrow(/policy/);
+  mock.rpc.mockResolvedValueOnce({ data: true });
+  await expect(resume()).resolves.toBe(session.url);
+  expect(mock.rpc).toHaveBeenLastCalledWith(
+    "accept_checkout_refund_policy",
+    expect.objectContaining({
+      p_order_id: orderId,
+      p_amount_cents: session.amount_total,
+    }),
+  );
+  expect(mock.create).not.toHaveBeenCalled();
+});
+
+it("reuses the original receipt on resume and never stamps older paid orders", async () => {
+  await expect(
+    openStripeOrderCheckout(account, { ...payment, stripe_session_id: session.id }),
+  ).resolves.toBe(session.url);
+  await expect(
+    openStripeOrderCheckout(account, { ...payment, ...noReceipt, payment_status: "paid" }),
+  ).resolves.toContain("/checkout/result");
+  expect(mock.rpc).not.toHaveBeenCalled();
+  expect(mock.retrieve).toHaveBeenCalledTimes(1);
+});
+
 it("quotes the editable monthly price until reservation and then uses the accepted amount", async () => {
   const { input, reserved } = monthlyCheckout();
-  const offer = input.branded.offer;
+  const offer = input.branded;
   const quote = () =>
     readBrandedCheckoutQuote({
       med: input.med,
@@ -266,11 +417,11 @@ it("creates a monthly Checkout Session without a legacy plan and sends Stripe on
       p_med: "branded",
       p_price_id: "foundayo-tablet-0.8",
       p_expected_amount_cents: 29900,
-      p_offer: input.branded.offer,
+      p_offer: input.branded,
     }),
   );
   expect(mock.contact).toHaveBeenCalledWith("branded", input.email);
-  expect(input.branded.offer.states).toEqual(["DC"]);
+  expect(input.branded.states).toEqual(["DC"]);
   const [payload] = mock.create.mock.calls[0];
   expect(payload.line_items[0].price_data.unit_amount).toBe(29900);
   expect(JSON.stringify(payload)).not.toMatch(
@@ -285,13 +436,13 @@ it("rejects a mismatch between the branded quote and reservation before sending 
   await expect(
     startStripeOrderCheckout(account, {
       ...input,
-      branded: { ...input.branded, expectedAmount: 34900 },
+      review: reviewFor(34900),
     }),
   ).rejects.toThrow();
   await expect(
     startStripeOrderCheckout(account, {
       ...input,
-      branded: { ...input.branded, offer: { ...input.branded.offer, pharmacyId: "other" } },
+      branded: { ...input.branded, pharmacyId: "other" },
     }),
   ).rejects.toThrow();
   expect(mock.create).not.toHaveBeenCalled();
@@ -426,25 +577,55 @@ const sandboxReceipt = {
   },
 };
 
+function manualPayment(livemode = false) {
+  mockOrderPayment({
+    ...row,
+    payment_status: "paid",
+    orders: { ...row.orders, stripe_payment_intent_id: "pi_captured" },
+  });
+  const intent = {
+    id: "pi_captured",
+    livemode,
+    amount: session.amount_total,
+    amount_received: session.amount_total,
+    currency: "usd",
+    status: "succeeded",
+    latest_charge: {
+      livemode,
+      currency: "usd",
+      status: "succeeded",
+      captured: true,
+      disputed: false,
+      amount_refunded: 0,
+      refunded: false,
+      amount_captured: session.amount_total,
+      payment_intent: "pi_captured",
+    },
+  };
+  mock.readIntent.mockResolvedValue(intent);
+  return intent;
+}
+
 it.each([true, false])(
   "reconciles a timed-out Sandbox refund when a receipt exists: %s",
   async (found) => {
+    manualPayment();
     mock.rpc.mockResolvedValueOnce({
       data: { createdAt: new Date().toISOString(), paymentIntent: "pi_captured", refundId: null },
     });
     mock.refund.mockRejectedValueOnce(new Error("timeout"));
     mock.listRefunds.mockReturnValue(found ? [sandboxReceipt] : []);
 
-    const refund = refundSandboxOrder(account, sandboxRequest);
+    const refund = refundOrderManually(account, sandboxRequest);
     if (found) {
       await expect(refund).resolves.toBe("succeeded");
       expect(mock.rpc.mock.calls.map(([name]) => name)).toEqual([
-        "claim_admin_sandbox_refund",
-        "save_admin_sandbox_refund",
+        "claim_admin_refund",
+        "save_admin_refund",
       ]);
     } else {
       await expect(refund).rejects.toThrow("Stripe has not confirmed this request");
-      expect(mock.rpc.mock.calls.map(([name]) => name)).toEqual(["claim_admin_sandbox_refund"]);
+      expect(mock.rpc.mock.calls.map(([name]) => name)).toEqual(["claim_admin_refund"]);
     }
     expect(mock.refund).toHaveBeenCalledTimes(1);
     expect(mock.listRefunds).toHaveBeenCalledExactlyOnceWith({ payment_intent: "pi_captured" });
@@ -478,7 +659,7 @@ it("offers Sandbox admin recovery only for an already-started full refund on the
     orders: { ...row.orders, stripe_payment_intent_id: panel.paymentIntent },
   };
   mockOrderPayment(paid);
-  await expect(loadAdminSandboxRefundPayment(orderId, accountId)).resolves.toMatchObject({
+  await expect(loadAdminRefundPayment(orderId, accountId, "test")).resolves.toMatchObject({
     canResumeEarlierFullRefund: false,
   });
 
@@ -488,7 +669,7 @@ it("offers Sandbox admin recovery only for an already-started full refund on the
     refund_status: "pending",
   };
   mockOrderPayment(requested);
-  await expect(loadAdminSandboxRefundPayment(orderId, accountId)).resolves.toMatchObject({
+  await expect(loadAdminRefundPayment(orderId, accountId, "test")).resolves.toMatchObject({
     canResumeEarlierFullRefund: true,
   });
   for (const order of [
@@ -496,7 +677,7 @@ it("offers Sandbox admin recovery only for an already-started full refund on the
     { ...requested, refund_status: "failed" },
   ]) {
     mockOrderPayment(order);
-    await expect(loadAdminSandboxRefundPayment(orderId, accountId)).resolves.toMatchObject({
+    await expect(loadAdminRefundPayment(orderId, accountId, "test")).resolves.toMatchObject({
       canResumeEarlierFullRefund: false,
     });
   }
@@ -508,9 +689,10 @@ it("closes a reviewed Sandbox request only after checking for its matching Strip
     { ...sandboxReceipt, metadata: { ...sandboxReceipt.metadata, refund_request_id: "other" } },
   ]);
 
-  await expect(closeReviewedSandboxRefund(account, sandboxRequest)).resolves.toBe("closed");
+  await expect(closeReviewedRefund(account, sandboxRequest)).resolves.toBe("closed");
   expect(mock.listRefunds).toHaveBeenCalledExactlyOnceWith({ payment_intent: "pi_captured" });
-  expect(mock.rpc).toHaveBeenLastCalledWith("close_admin_sandbox_refund", {
+  expect(mock.rpc).toHaveBeenLastCalledWith("close_admin_refund", {
+    p_mode: "test",
     p_actor_id: userId,
     p_order_id: orderId,
     p_account_id: accountId,
@@ -523,13 +705,13 @@ it("saves a matching Stripe receipt instead of closing the reviewed request", as
   useReviewedSandboxRequest();
   mock.listRefunds.mockReturnValue([sandboxReceipt]);
 
-  await expect(closeReviewedSandboxRefund(account, sandboxRequest)).resolves.toBe("succeeded");
+  await expect(closeReviewedRefund(account, sandboxRequest)).resolves.toBe("succeeded");
   expect(mock.rpc.mock.calls.map(([name]) => name)).toEqual([
-    "admin_sandbox_refund_payment",
-    "save_admin_sandbox_refund",
+    "admin_refund_payment",
+    "save_admin_refund",
   ]);
   expect(mock.rpc).toHaveBeenLastCalledWith(
-    "save_admin_sandbox_refund",
+    "save_admin_refund",
     expect.objectContaining({
       p_request_id: sandboxRequest.requestId,
       p_refund_id: sandboxReceipt.id,
@@ -541,19 +723,85 @@ it("saves a matching Stripe receipt instead of closing the reviewed request", as
 
 it("keeps the request reserved when the provider lookup fails or the request is too recent", async () => {
   useReviewedSandboxRequest(false);
-  await expect(closeReviewedSandboxRefund(account, sandboxRequest)).rejects.toThrow("eligible");
+  await expect(closeReviewedRefund(account, sandboxRequest)).rejects.toThrow("eligible");
   expect(mock.listRefunds).not.toHaveBeenCalled();
 
   useReviewedSandboxRequest();
   mock.listRefunds.mockImplementation(() => {
     throw new Error("lookup unavailable");
   });
-  await expect(closeReviewedSandboxRefund(account, sandboxRequest)).rejects.toThrow(
-    "lookup unavailable",
-  );
+  await expect(closeReviewedRefund(account, sandboxRequest)).rejects.toThrow("lookup unavailable");
   expect(mock.rpc.mock.calls.map(([name]) => name)).toEqual([
-    "admin_sandbox_refund_payment",
-    "admin_sandbox_refund_payment",
+    "admin_refund_payment",
+    "admin_refund_payment",
   ]);
+  expect(mock.refund).not.toHaveBeenCalled();
+});
+
+it("rejects manual refunds on a mismatched mode, uncollected funds or a lower provider balance", async () => {
+  const intent = manualPayment();
+  mock.readIntent
+    .mockResolvedValueOnce({ ...intent, livemode: true })
+    .mockResolvedValueOnce({ ...intent, status: "requires_capture", amount_received: 0 })
+    .mockResolvedValueOnce({
+      ...intent,
+      latest_charge: { ...intent.latest_charge, amount_refunded: 1 },
+    });
+  mock.listRefunds.mockReturnValue([]);
+  for (let i = 0; i < 3; i++)
+    await expect(refundOrderManually(account, sandboxRequest)).rejects.toThrow();
+  expect(mock.rpc).not.toHaveBeenCalled();
+  expect(mock.refund).not.toHaveBeenCalled();
+});
+
+it.each([500, session.amount_total])(
+  "uses the activated live account for a manual %i cent refund",
+  async (amountCents) => {
+    vi.stubEnv("BELUGA_WEBHOOK_MODE", "live");
+    vi.stubEnv("BELUGA_PRODUCTION_API_KEY", "synthetic");
+    vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "true");
+    vi.stubEnv("BELUGA_WEBHOOK_SECRET", "x".repeat(32));
+    const live = { ...account, mode: "live" as const };
+    manualPayment(true);
+    mock.rpc.mockResolvedValueOnce({ data: false });
+    await expect(refundOrderManually(live, sandboxRequest)).rejects.toThrow("unavailable");
+    expect(mock.readIntent).not.toHaveBeenCalled();
+    mock.rpc.mockImplementation(async (name: string) => ({
+      data:
+        name === "refund_actions_enabled"
+          ? true
+          : name === "claim_admin_refund"
+            ? { createdAt: new Date().toISOString(), paymentIntent: "pi_captured", refundId: null }
+            : null,
+    }));
+    mock.refund.mockResolvedValue({ ...sandboxReceipt, amount: amountCents });
+    expect(await refundOrderManually(live, { ...sandboxRequest, amountCents })).toBe("succeeded");
+    expect(mock.refund).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ amount: amountCents, payment_intent: "pi_captured" }),
+      { idempotencyKey: "legacyrx-admin-refund:" + sandboxRequest.requestId },
+    );
+    expect(mock.rpc).toHaveBeenLastCalledWith(
+      "save_admin_refund",
+      expect.objectContaining({
+        p_mode: "live",
+        p_account_id: accountId,
+        p_amount_cents: amountCents,
+      }),
+    );
+  },
+);
+
+it("recovers a manual refund when the Stripe balance changed before the response was recorded", async () => {
+  const intent = manualPayment();
+  mock.readIntent.mockResolvedValue({
+    ...intent,
+    latest_charge: { ...intent.latest_charge, amount_refunded: 500 },
+  });
+  mock.listRefunds.mockReturnValue([sandboxReceipt]);
+  expect(await refundOrderManually(account, sandboxRequest)).toBe("succeeded");
+  expect(mock.rpc).toHaveBeenCalledExactlyOnceWith(
+    "save_admin_refund",
+    expect.objectContaining({ p_mode: "test", p_request_id: sandboxRequest.requestId }),
+  );
   expect(mock.refund).not.toHaveBeenCalled();
 });

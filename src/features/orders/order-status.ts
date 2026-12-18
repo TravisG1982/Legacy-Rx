@@ -3,6 +3,8 @@ export function orderStatusMessage(status: string): string {
   switch (status) {
     case "pending_payment":
       return "Checkout has not been completed.";
+    case "authorized":
+      return "Your card has been authorized. Payment has not been collected.";
     case "paid":
       return "Payment received. Your order is awaiting the next update.";
     case "prescribed":

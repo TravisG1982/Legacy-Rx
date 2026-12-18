@@ -59,6 +59,12 @@ async function readAdminOrderPage(data: AdminOrderFilter, background: boolean) {
     await auditAdminAction(actor.userId, "view_sandbox_orders", "order", null, "denied");
     throw new AdminAccessDenied("Stripe Sandbox order access is unavailable.");
   }
+  const { adminRefundAccount } = await import("@/features/checkout/refund-access.server");
+  const liveRefunds =
+    !sandbox &&
+    actor.role === "owner" &&
+    stripeCheckoutMode() === "live" &&
+    Boolean(await adminRefundAccount(actor.role).catch(() => null));
   const offset = (page - 1) * PAGE_SIZE;
   const stripeEnvironment = sandbox ? "stripe_test" : "stripe_live";
   const query = supabaseAdmin
@@ -131,6 +137,7 @@ async function readAdminOrderPage(data: AdminOrderFilter, background: boolean) {
     })),
     hasNextPage: (rows?.length ?? 0) > PAGE_SIZE,
     sandboxAvailable,
+    liveRefunds,
     visitDiagnosticsUnavailable: Boolean(visits?.error),
   };
 }

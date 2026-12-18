@@ -3,6 +3,7 @@ import type { Tables } from "@/integrations/supabase/types";
 export const ORDER_FILTERS = [
   ["all", "All statuses"],
   ["pending_payment", "Awaiting payment"],
+  ["authorized", "Authorized"],
   ["paid", "Paid"],
   ["prescribed", "Prescribed"],
   ["order_processing", "Processing"],

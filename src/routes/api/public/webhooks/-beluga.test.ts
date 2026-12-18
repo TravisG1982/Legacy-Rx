@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 
-const { rpc, insert, from, stripeConnection, createRefund } = vi.hoisted(() => ({
+const { rpc, insert, from, stripeConnection } = vi.hoisted(() => ({
   rpc: vi.fn(),
   insert: vi.fn(),
   from: vi.fn(),
   stripeConnection: vi.fn(),
-  createRefund: vi.fn(),
 }));
 vi.mock("@/integrations/supabase/client.server", () => ({
   supabaseAdmin: { rpc, from },
@@ -19,7 +18,6 @@ import {
   MAX_BELUGA_BODY_BYTES,
   reserveBelugaVisit,
 } from "@/integrations/beluga/beluga-webhook.server";
-import { refundReferredBelugaVisit } from "@/features/checkout/beluga-referred-refund.server";
 
 const handler = (
   Route.options.server!.handlers as {
@@ -93,7 +91,6 @@ beforeEach(() => {
   insert.mockReset().mockResolvedValue({ error: null });
   from.mockReset().mockReturnValue({ insert });
   stripeConnection.mockReset();
-  createRefund.mockReset();
   vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "true");
   vi.stubEnv("BELUGA_WEBHOOK_SECRET", SECRET);
   vi.stubEnv("BELUGA_WEBHOOK_MODE", "test");
@@ -149,7 +146,6 @@ describe("Beluga receiver", () => {
     });
     expect(from).not.toHaveBeenCalled();
     expect(stripeConnection).not.toHaveBeenCalled();
-    expect(createRefund).not.toHaveBeenCalled();
   });
 
   it("recognizes the same slot across time zones and distinguishes later reschedules", async () => {
@@ -418,90 +414,25 @@ describe("Beluga receiver", () => {
   });
 });
 
-describe("referral receipts and the disconnected refund operation", () => {
-  const orderId = "39bbd423-8f6e-415a-9b37-b6dbad575ad0";
-  const accountId = "acct_synthetic";
+describe("referral receipts are durably queued without calling Stripe in the webhook", () => {
   const referred = { ...base, event: "CONSULT_CONCLUDED", visitOutcome: "referred" };
-  const refund = {
-    id: "re_synthetic",
-    amount: 19900,
-    currency: "usd",
-    status: "succeeded",
-    payment_intent: "pi_synthetic",
-    metadata: { order_id: orderId, flow: "legacyrx_order_checkout" },
-  };
-
-  function setupPaidVisit(mode: "test" | "live" = "test") {
-    const account = {
-      mode,
-      accountId: vi.fn().mockResolvedValue(accountId),
-      stripe: { refunds: { create: createRefund } },
-    };
-    stripeConnection.mockReturnValue(account);
-    createRefund.mockResolvedValue(refund);
-
-    const visit = { order_id: orderId as string | null, creation_status: "created" };
-    const payment = {
-      order_id: orderId,
-      payment_status: "paid",
-      refund_requested_at: null as string | null,
-      refund_status: null as string | null,
-      refund_id: null,
-      amount_cents: refund.amount,
-      orders: { stripe_payment_intent_id: refund.payment_intent },
-    };
-    const visitQuery = {
-      eq: vi.fn().mockReturnThis(),
-      select: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn().mockResolvedValue({ data: visit, error: null }),
-    };
-    const eventQuery = {
-      eq: vi.fn().mockReturnThis(),
-      select: vi.fn().mockReturnThis(),
-      or: vi.fn().mockReturnThis(),
-      limit: vi.fn().mockResolvedValue({ data: [], error: null }),
-    };
-    const paymentQuery = {
-      eq: vi.fn().mockReturnThis(),
-      select: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn().mockResolvedValue({ data: payment, error: null }),
-    };
-    const queries = {
-      beluga_visits: visitQuery,
-      beluga_webhook_events: eventQuery,
-      stripe_order_checkout: paymentQuery,
-    };
-    from.mockImplementation((table: keyof typeof queries) => queries[table]);
-    let receipts = 0;
-    rpc.mockImplementation((name: string) => {
-      if (name === "receive_beluga_webhook")
-        return { data: receipts++ === 0 ? "stored" : "possible_duplicate", error: null };
-      if (name === "claim_stripe_order_refund") {
-        payment.refund_requested_at ??= new Date().toISOString();
-        return { error: null };
-      }
-      if (name === "save_stripe_order_refund") {
-        payment.payment_status = "refunded";
-        payment.refund_status = "succeeded";
-        return { error: null };
-      }
-      throw new Error("Unexpected RPC");
-    });
-    return { account, visit, payment, visitQuery, paymentQuery, eventQuery };
-  }
-
+  it("rejects unauthorized referrals before storage and leaves all payment actions to the worker", async () => {
+    expect((await send(request(referred, { secret: WRONG_SECRET }))).status).toBe(401);
+    expect(rpc).not.toHaveBeenCalled();
+    expect((await send(request({ ...base, event: "CONSULT_CANCELED" }))).status).toBe(200);
+    expect((await send(request({ ...referred, visitOutcome: "prescribed" }))).status).toBe(200);
+    expect(stripeConnection).not.toHaveBeenCalled();
+  });
   it("does not start a refund when the referral receipt cannot be stored", async () => {
-    setupPaidVisit();
     rpc.mockResolvedValueOnce({ data: null, error: { message: "Synthetic storage failure" } });
     expect((await send(request(referred))).status).toBe(503);
+    expect(stripeConnection).not.toHaveBeenCalled();
     expect(from).not.toHaveBeenCalled();
-    expect(createRefund).not.toHaveBeenCalled();
   });
 
   it.each(["test", "live"] as const)(
     "stores and acknowledges referred events and repeats without initiating Stripe refunds in %s",
     async (mode) => {
-      setupPaidVisit(mode);
       vi.stubEnv("BELUGA_WEBHOOK_MODE", mode);
       for (const _ of [1, 2]) {
         const response = await send(request(referred));
@@ -518,95 +449,8 @@ describe("referral receipts and the disconnected refund operation", () => {
       );
       expect(from).not.toHaveBeenCalled();
       expect(stripeConnection).not.toHaveBeenCalled();
-      expect(createRefund).not.toHaveBeenCalled();
     },
   );
-
-  const runRefundPrototype = () => refundReferredBelugaVisit(referred.masterId, "test");
-
-  it("still supports one full refund for a paid visit when called explicitly", async () => {
-    const { visitQuery, paymentQuery } = setupPaidVisit();
-    await runRefundPrototype();
-    await runRefundPrototype();
-    expect(visitQuery.eq).toHaveBeenCalledWith("master_id", referred.masterId);
-    expect(visitQuery.eq).toHaveBeenCalledWith("environment", "test");
-    expect(paymentQuery.eq).toHaveBeenCalledWith("order_id", orderId);
-    expect(paymentQuery.eq).toHaveBeenCalledWith("payment_mode", "test");
-    expect(createRefund).toHaveBeenCalledExactlyOnceWith(
-      {
-        payment_intent: refund.payment_intent,
-        amount: refund.amount,
-        metadata: refund.metadata,
-      },
-      { idempotencyKey: "legacyrx-order-refund:" + orderId },
-    );
-    expect(rpc).toHaveBeenCalledWith(
-      "save_stripe_order_refund",
-      expect.objectContaining({
-        p_order_id: orderId,
-        p_mode: "test",
-        p_refund_status: "succeeded",
-      }),
-    );
-  });
-
-  it("retries a lost Stripe response with the same Stripe request", async () => {
-    setupPaidVisit();
-    createRefund.mockRejectedValueOnce(
-      new Error("Synthetic timeout after Stripe accepted the refund"),
-    );
-    await expect(runRefundPrototype()).rejects.toThrow("Synthetic timeout");
-    await runRefundPrototype();
-    expect(createRefund).toHaveBeenCalledTimes(2);
-    expect(createRefund.mock.calls[0]).toEqual(createRefund.mock.calls[1]);
-  });
-
-  it("shares one refund idempotency key across concurrent identical calls", async () => {
-    setupPaidVisit();
-    let finish!: (value: typeof refund) => void;
-    const providerResult = new Promise<typeof refund>((resolve) => {
-      finish = resolve;
-    });
-    createRefund.mockReturnValue(providerResult);
-    const requests = Promise.all([runRefundPrototype(), runRefundPrototype()]);
-    try {
-      await vi.waitFor(() => expect(createRefund).toHaveBeenCalledTimes(2));
-      expect(createRefund.mock.calls[0]).toEqual(createRefund.mock.calls[1]);
-    } finally {
-      finish(refund);
-      await requests;
-    }
-  });
-
-  it("keeps cancellation and other outcomes receipt-only and rejects an unauthorized referral", async () => {
-    setupPaidVisit();
-    expect((await send(request({ ...base, event: "CONSULT_CANCELED" }))).status).toBe(200);
-    expect((await send(request({ ...referred, visitOutcome: "prescribed" }))).status).toBe(200);
-    expect((await send(request(referred, { secret: WRONG_SECRET }))).status).toBe(401);
-    expect(from).not.toHaveBeenCalled();
-    expect(createRefund).not.toHaveBeenCalled();
-  });
-
-  it("skips unlinked visits and recorded contradictory outcomes", async () => {
-    const { visit, eventQuery } = setupPaidVisit();
-    visit.order_id = null;
-    await runRefundPrototype();
-    visit.order_id = orderId;
-    eventQuery.limit.mockResolvedValue({ data: [{ id: "synthetic-prescription" }], error: null });
-    await runRefundPrototype();
-    expect(stripeConnection).not.toHaveBeenCalled();
-  });
-
-  it("rejects an unconfirmed payment or a Stripe mode mismatch", async () => {
-    const { account, payment } = setupPaidVisit();
-    payment.payment_status = "pending";
-    await expect(runRefundPrototype()).rejects.toThrow("The Stripe payment is unconfirmed.");
-    payment.payment_status = "paid";
-    stripeConnection.mockReturnValue({ ...account, mode: "live" });
-    await expect(runRefundPrototype()).rejects.toThrow("Stripe is unavailable");
-    expect(account.accountId).not.toHaveBeenCalled();
-    expect(createRefund).not.toHaveBeenCalled();
-  });
 });
 
 describe("internal visit reservation", () => {

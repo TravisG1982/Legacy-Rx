@@ -413,7 +413,7 @@ function DealOfTheDayPage() {
               Check if I qualify <span aria-hidden="true">→</span>
             </Link>
             <p className="assure">
-              <span className="stars">★★★★★</span> Free to check · you only pay if a provider approves you.
+              <span className="stars">★★★★★</span> Free assessment · Review pricing before payment.
             </p>
           </div>
 
@@ -721,7 +721,7 @@ function DealOfTheDayPage() {
             Offer ends in
           </div>
         </div>
-        <p>Takes about 2 minutes. Free to check, and you only pay if a licensed provider approves you.</p>
+        <p>The free assessment takes about 2 minutes. Review pricing and terms before payment.</p>
         <Link to={CTA} search={CTA_SEARCH} className="btn btn-gold wide" onClick={() => click("final")}>
           Check if I qualify <span aria-hidden="true">→</span>
         </Link>

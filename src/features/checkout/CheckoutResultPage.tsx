@@ -7,6 +7,8 @@ import { useCheckoutRedirect } from "./use-checkout-redirect";
 import { useCheckoutStatus } from "./use-checkout-status";
 import { openCheckoutIntake, resumeCheckout } from "./checkout.functions";
 import { ConsultationBooking } from "./ConsultationBooking";
+import { PaymentReview } from "./PaymentReview";
+import type { CheckoutReview } from "./refund-policy";
 import type { CheckoutMed } from "@/features/catalog/checkout-med";
 import { orderMoney } from "@/features/orders/order-progress";
 
@@ -18,6 +20,7 @@ const MESSAGES: Record<string, string> = {
   pending_payment: "Waiting for the payment result…",
   payment_failed: "The payment did not go through. You can try again.",
   authorized: "The payment was authorized (not yet captured).",
+  released: "The card authorization was released. No payment was collected.",
   paid: "Payment received.",
   abandoned: "This payment was not completed.",
   refunded: "Your payment was refunded.",
@@ -67,7 +70,7 @@ function CheckoutResult({ o, t, order, cancelled, guest }: CheckoutSearch & { gu
     setBusy(value);
   }
 
-  async function act(action: "resume" | "intake") {
+  async function act(action: "resume" | "intake", review?: CheckoutReview) {
     if (!order || busy) return;
     const data = { orderId: order };
     setPending(true);
@@ -75,7 +78,7 @@ function CheckoutResult({ o, t, order, cancelled, guest }: CheckoutSearch & { gu
     let recheck = action === "resume";
     try {
       if (action === "resume") {
-        const { url } = await resume({ data });
+        const { url } = await resume({ data: { ...data, review } });
         redirect(url);
         return;
       }
@@ -167,16 +170,31 @@ function CheckoutResult({ o, t, order, cancelled, guest }: CheckoutSearch & { gu
               We received a cancellation request for your visit.
             </p>
           )}
-          {order && state.status === "pending_payment" && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy}
-              onClick={() => void act("resume")}
-            >
-              Resume checkout
-            </button>
-          )}
+          {order &&
+            state.status === "pending_payment" &&
+            (state.reviewAmountCents != null ? (
+              <>
+                <p className="qsub">
+                  Order total · {orderMoney.format(state.reviewAmountCents / 100)}
+                </p>
+                <PaymentReview
+                  key={state.reviewAmountCents}
+                  amountCents={state.reviewAmountCents}
+                  busy={busy}
+                  label="Resume checkout"
+                  onConfirm={(review) => void act("resume", review)}
+                />
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void act("resume")}
+              >
+                Resume checkout
+              </button>
+            ))}
           {order && (state.canContinueIntake || state.intakeSubmitted || state.bookingStatus) && (
             <div className="checkout-steps">
               {state.bookingStatus === "available" && (

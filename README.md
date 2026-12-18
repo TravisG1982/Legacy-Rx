@@ -24,6 +24,14 @@ Keep server-only modules in `*.server.ts` and TanStack server functions in `*.fu
 - Before replacing a configured med and plan, review paid orders that still need an intake. Keep their verified previous pharmacy and patient preference under `previousOffers` in the same-mode checkout catalog and verify that an older paid order can continue.
 - See [day-one Stripe reconciliation](STRIPE_RECONCILIATION.md) for the order references export and the Stripe report columns used for accounting.
 
+### Refunds and cancellations
+
+- Apply the seven migrations from `20261217150000` through `20261217152500` in order before deploying the payment actions. Confirm `public.live_refund_activation` is empty on first deployment. Sandbox operations remain available.
+- During the rollout, only the new admin app can initiate a Beluga cancellation. Refresh older admin tabs after deployment. The prior app can still record responses for requests already sent. Verify those orders in the cancellation queue after deployment.
+- Verify `CRON_SECRET` and the five-minute schedule for `/api/cron/checkout-refunds`. The worker requires matching Stripe, Beluga API and Beluga webhook modes. Verify automatic and manual refunds in Sandbox before cutover.
+- At the approved #16 cutover, verify the LegacyRX Stripe account ID and matching production Beluga configuration. Before the first live payment, enable the single row in `public.live_refund_activation` for that account via a privileged database session. Verify that `public.refund_actions_enabled` returns true in live mode only for that account. Live manual actions require an Owner with MFA.
+- To pause new refund actions, set that row's `enabled` to false. This does not stop Checkout or undo requests already sent. Pause new sales separately if needed. Keep receiving signed receipts, reconcile in-flight operations, and review payments and clinical events received during the pause. The queues do not backfill those events automatically.
+
 ### Branded monthly checkout
 
 Assign a stable, opaque UUID under `monthlyOffers` in the server-only `BELUGA_CHECKOUT_CATALOG` for each approved first order. Start at `/qualify?med=branded&offer=<uuid>`. The selection survives assessment and sign-in. The application has no default dose. Each reservation retains the provider details, eligible states and the amount accepted from `branded_monthly_prices`. A change to coverage before payment requires a fresh quote. After payment, the server checks the latest assessment against the saved coverage before creating or retrying a visit. A monthly order without verifiable coverage requires support review. An existing visit can still be looked up by its original ID.

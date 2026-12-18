@@ -32,8 +32,50 @@ export type Database = {
         };
         Relationships: [];
       };
-      sandbox_beluga_cancellations: {
-        Row: { order_id: string; master_id: string; outcome: string; requested_at: string };
+      checkout_intake_expiries: {
+        Row: {
+          order_id: string;
+          next_check_at: string | null;
+          check_started_at: string | null;
+          checks: number;
+          state: string;
+        };
+        Insert: never;
+        Update: never;
+        Relationships: [];
+      };
+      checkout_referral_refunds: {
+        Row: {
+          order_id: string;
+          master_id: string;
+          operation_id: string;
+          covered_by_prior_refunds: boolean;
+          amount_cents: number | null;
+          claimed_at: string | null;
+          lease_until: string | null;
+          stripe_refund_id: string | null;
+          review_reason: string | null;
+          next_check_at: string | null;
+          checks: number;
+        };
+        Insert: never;
+        Update: never;
+        Relationships: [];
+      };
+      beluga_order_cancellations: {
+        Row: {
+          order_id: string;
+          master_id: string | null;
+          intake_expired: boolean;
+          outcome: string;
+          requested_at: string;
+          api_outcome: string | null;
+          api_already_processed: boolean | null;
+          refund_lease_until: string | null;
+          review_reason: string | null;
+          checks: number;
+          next_check_at: string | null;
+        };
         Insert: { order_id: string; master_id: string; outcome?: string; requested_at?: string };
         Update: { order_id?: string; master_id?: string; outcome?: string; requested_at?: string };
         Relationships: [];
@@ -73,6 +115,26 @@ export type Database = {
           },
         ];
       };
+      stripe_order_checkout_events: {
+        Row: {
+          stripe_account_id: string;
+          event_id: string;
+          order_id: string;
+          event_type: string;
+          received_at: string;
+        };
+        Insert: never;
+        Update: never;
+        Relationships: [
+          {
+            foreignKeyName: "stripe_order_checkout_events_order_id_fkey";
+            columns: ["order_id"];
+            isOneToOne: false;
+            referencedRelation: "stripe_order_checkout";
+            referencedColumns: ["order_id"];
+          },
+        ];
+      };
       stripe_order_checkout: {
         Row: {
           order_id: string;
@@ -81,11 +143,19 @@ export type Database = {
           stripe_account_id: string;
           amount_cents: number;
           payment_mode: "test" | "live";
-          payment_status: "pending" | "expired" | "paid" | "refunded";
+          payment_status: "pending" | "expired" | "authorized" | "released" | "paid" | "refunded";
+          authorized_at: string | null;
+          authorization_event_id: string | null;
+          authorization_check_at: string | null;
+          release_requested_at: string | null;
+          release_lease_until: string | null;
           refund_requested_at: string | null;
           refund_id: string | null;
           refund_status: "pending" | "succeeded" | "failed" | null;
           checkout_offer: Json | null;
+          refund_policy_version: string | null;
+          refund_policy_accepted_at: string | null;
+          consultation_fee_cents: number | null;
         };
         Insert: {
           order_id: string;
@@ -96,7 +166,10 @@ export type Database = {
           payment_mode: "test" | "live";
         };
         Update: {
-          payment_status?: "pending" | "expired" | "paid" | "refunded";
+          payment_status?: "pending" | "expired" | "authorized" | "released" | "paid" | "refunded";
+          authorization_check_at?: string | null;
+          release_requested_at?: string | null;
+          release_lease_until?: string | null;
           refund_requested_at?: string | null;
           refund_id?: string | null;
           refund_status?: "pending" | "succeeded" | "failed" | null;
@@ -777,7 +850,14 @@ export type Database = {
           status: string;
           environment: string;
           search_text: string;
-          payment_status: "pending" | "expired" | "paid" | "refunded" | null;
+          payment_status:
+            | "pending"
+            | "expired"
+            | "authorized"
+            | "released"
+            | "paid"
+            | "refunded"
+            | null;
           refund_status: "pending" | "succeeded" | "failed" | null;
           refund_failed: boolean;
           intake_submitted: boolean;
@@ -853,8 +933,103 @@ export type Database = {
         };
         Returns: undefined;
       };
-      claim_sandbox_beluga_cancellation: {
+      record_checkout_authorization: {
         Args: {
+          p_mode: string;
+          p_account_id: string;
+          p_order_id: string;
+          p_session_id: string;
+          p_intent: string;
+          p_amount: number;
+          p_event_id: string;
+        };
+        Returns: string;
+      };
+      reconcile_checkout_authorization: {
+        Args: {
+          p_mode: string;
+          p_account_id: string;
+          p_order_id: string;
+          p_session_id: string;
+          p_intent: string;
+          p_amount: number;
+          p_result: string;
+          p_actor_id: string | null;
+          p_unopened: boolean;
+        };
+        Returns: string;
+      };
+      refund_actions_enabled: { Args: { p_mode: string; p_account_id: string }; Returns: boolean };
+      due_checkout_refunds: {
+        Args: { p_mode: string; p_account_id: string };
+        Returns: {
+          order_id: string;
+          kind: "referral" | "cancellation" | "expiry" | "authorization";
+        }[];
+      };
+      claim_intake_expiry: {
+        Args: {
+          p_mode: string;
+          p_order_id: string;
+          p_master_id: string;
+          p_account_id: string;
+          p_intent: string;
+          p_amount: number;
+          p_visit: string;
+          p_payment: string;
+        };
+        Returns: string;
+      };
+      claim_referral_refund: {
+        Args: {
+          p_mode: string;
+          p_order_id: string;
+          p_master_id: string;
+          p_account_id: string;
+          p_intent: string;
+          p_amount: number;
+          p_version: string;
+          p_fee: number;
+          p_prior_refunds: Json;
+          p_visit: string;
+          p_payment: string;
+        };
+        Returns: Json;
+      };
+      save_referral_refund: {
+        Args: {
+          p_mode: string;
+          p_order_id: string;
+          p_account_id: string;
+          p_payment_intent_id: string;
+          p_amount_cents: number;
+          p_currency: string;
+          p_refund_id: string;
+          p_refund_status: string;
+          p_operation_id: string;
+        };
+        Returns: undefined;
+      };
+      due_order_cancellations: {
+        Args: { p_mode: string; p_account_id: string };
+        Returns: { order_id: string }[];
+      };
+      reconcile_order_cancellation: {
+        Args: {
+          p_mode: string;
+          p_order_id: string;
+          p_master_id: string;
+          p_account_id: string;
+          p_intent: string;
+          p_amount: number;
+          p_visit: string;
+          p_payment: string;
+        };
+        Returns: string;
+      };
+      claim_beluga_cancellation: {
+        Args: {
+          p_mode: string;
           p_actor_id: string;
           p_order_id: string;
           p_account_id: string;
@@ -862,11 +1037,30 @@ export type Database = {
         };
         Returns: Json;
       };
-      save_sandbox_beluga_cancellation: {
-        Args: { p_actor_id: string; p_order_id: string; p_master_id: string; p_outcome: string };
+      save_beluga_cancellation: {
+        Args: {
+          p_mode: string;
+          p_account_id: string;
+          p_actor_id: string | null;
+          p_order_id: string;
+          p_master_id: string;
+          p_outcome: string;
+          p_already_processed: boolean | null;
+        };
         Returns: undefined;
       };
       queue_checkout_intake_reminders: { Args: Record<PropertyKey, never>; Returns: number };
+      accept_checkout_refund_policy: {
+        Args: {
+          p_order_id: string;
+          p_mode: string;
+          p_account_id: string;
+          p_amount_cents: number;
+          p_version: string;
+          p_consultation_fee_cents: number;
+        };
+        Returns: boolean;
+      };
       reserve_stripe_order_checkout: {
         Args: {
           p_user_id: string | null;
@@ -918,12 +1112,13 @@ export type Database = {
         Returns: undefined;
       };
       admin_order_summary: { Args: { p_from: string; p_through: string }; Returns: Json };
-      admin_sandbox_refund_payment: {
-        Args: { p_order_id: string; p_account_id: string };
+      admin_refund_payment: {
+        Args: { p_mode: string; p_order_id: string; p_account_id: string };
         Returns: Json;
       };
-      claim_admin_sandbox_refund: {
+      claim_admin_refund: {
         Args: {
+          p_mode: string;
           p_actor_id: string;
           p_order_id: string;
           p_account_id: string;
@@ -933,8 +1128,9 @@ export type Database = {
         };
         Returns: Json;
       };
-      close_admin_sandbox_refund: {
+      close_admin_refund: {
         Args: {
+          p_mode: string;
           p_actor_id: string;
           p_order_id: string;
           p_account_id: string;
@@ -942,8 +1138,9 @@ export type Database = {
         };
         Returns: undefined;
       };
-      save_admin_sandbox_refund: {
+      save_admin_refund: {
         Args: {
+          p_mode: string;
           p_request_id: string;
           p_order_id: string;
           p_account_id: string;

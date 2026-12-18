@@ -52,11 +52,15 @@ const readbackSchema = z.object({
   status: z.literal(200),
   masterId: belugaMasterIdSchema,
   visitStatus: z.enum(["active", "pending", "admin", "resolved", "holding", "canceled"]),
+  pharmacyOrders: z.unknown().optional(),
+  visitOutcome: z.unknown().optional(),
   updateTimestamp: z.string().datetime().optional(),
   resolvedStatus: z.enum(["open", "closed"]).optional(),
   data: z
     .object({
       visitType: z.unknown().optional(),
+      rxHistory: z.unknown().optional(),
+      visitOutcome: z.unknown().optional(),
       formObj: z
         .object({
           state: z.unknown().optional(),
@@ -96,6 +100,13 @@ function bookingStatus(data: z.infer<typeof readbackSchema>["data"], validIntake
   return scheduledVisit.safeParse(booking).success ? "scheduled" : "unverified";
 }
 const intakeAnswersSchema = z.array(z.object({ question: z.string().min(1), answer: z.string() }));
+
+function intakeStatus(data: z.infer<typeof readbackSchema>["data"]) {
+  const answers = intakeAnswersSchema.safeParse(data?.formObj?.intakeResults);
+  if (!answers.success) return "unknown";
+  return answers.data.length === 0 ? "unsubmitted" : "submitted";
+}
+
 const errorSchema = z.object({ status: z.literal(400), error: z.string() });
 const cancellationSchema = z.object({
   status: z.literal(200),
@@ -187,9 +198,31 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
     });
   }
 
+  async function lookup(masterId: string, signal?: AbortSignal) {
+    const id = belugaMasterIdSchema.safeParse(masterId);
+    if (!id.success) throw new Error("Invalid Beluga visit identifier.");
+    try {
+      const response = await request(`/visit/externalFetch/${id.data}`, { signal });
+      const body: unknown = await response.json();
+      const success = readbackSchema.safeParse(body);
+      if (response.ok && success.success && success.data.masterId === id.data) {
+        return success.data;
+      }
+      const failure = errorSchema.safeParse(body);
+      if (
+        (response.ok || response.status === 400) &&
+        failure.success &&
+        failure.data.error === "Visit not found"
+      )
+        return null;
+    } catch {
+      // Vendor errors and response bodies can contain sensitive data.
+    }
+    throw new Error("Beluga visit lookup could not be verified.");
+  }
+
   return {
-    async cancelSandboxVisit(masterId: string) {
-      if (!staging) throw new Error("Beluga cancellation is limited to staging.");
+    async cancelVisit(masterId: string) {
       const id = belugaMasterIdSchema.parse(masterId);
       try {
         const response = await request("/external/cancelVisit", {
@@ -199,14 +232,15 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
         const body: unknown = await response.json();
         const result = cancellationSchema.safeParse(body);
         if (response.ok && result.success) {
-          if (result.data.outcome === "resolved") return "resolved";
-          // A pre-existing cancellation is reviewed until staging confirms how it was reached.
-          if (!result.data.alreadyProcessed) return "canceled";
+          return {
+            outcome: result.data.outcome,
+            alreadyProcessed: result.data.alreadyProcessed ?? false,
+          };
         }
       } catch {
         // A lost response can hide a completed cancellation. Do not repeat the POST.
       }
-      return "uncertain";
+      return { outcome: "uncertain", alreadyProcessed: null } as const;
     },
 
     async create(payload: ReturnType<typeof buildBelugaIntake>): Promise<Creation> {
@@ -252,42 +286,64 @@ export function belugaVisitClient(environment: BelugaEnvironment) {
       return { state: "uncertain", reason: response?.ok ? "invalid_response" : "http_error" };
     },
 
-    async read(masterId: string, signal?: AbortSignal) {
-      const id = belugaMasterIdSchema.safeParse(masterId);
-      if (!id.success) throw new Error("Invalid Beluga visit identifier.");
-      try {
-        const response = await request(`/visit/externalFetch/${id.data}`, { signal });
-        const body: unknown = await response.json();
-        const success = readbackSchema.safeParse(body);
-        if (response.ok && success.success && success.data.masterId === id.data) {
-          const { data, visitStatus, resolvedStatus } = success.data;
-          const answers = intakeAnswersSchema.safeParse(data?.formObj?.intakeResults);
-          const intake = !answers.success
-            ? "unknown"
-            : answers.data.length === 0
-              ? "unsubmitted"
-              : "submitted";
-          return {
-            intake,
-            syncRequired: readbackSyncRequired(data),
-            booking: bookingStatus(data, answers.success),
-            formStatus:
-              visitStatus === "resolved" || visitStatus === "canceled"
-                ? "closed"
-                : (resolvedStatus ?? "unknown"),
-          } as const;
-        }
-        const failure = errorSchema.safeParse(body);
+    async refundVisitStatus(masterId: string, check: "refund" | "expiry" | "cancel" = "refund") {
+      const visit = await lookup(masterId);
+      if (!visit) return check === "expiry" ? "missing" : "unverified";
+      const intake = intakeStatus(visit.data);
+      if (check === "expiry" && intake === "submitted") return "submitted";
+      const orders = visit.pharmacyOrders;
+      const prescriptions = visit.data?.rxHistory;
+      if (
+        (Array.isArray(orders) && orders.length) ||
+        (Array.isArray(prescriptions) && prescriptions.length)
+      )
+        return "pharmacy";
+      // Staging omits pharmacyOrders for a canceled visit with empty rxHistory.
+      // An omitted list alone, a malformed list or a missing history is insufficient.
+      if (
+        !Array.isArray(prescriptions) ||
+        (orders !== undefined && !Array.isArray(orders)) ||
+        !visit.resolvedStatus
+      )
+        return "unverified";
+      const outcomes = [visit.visitOutcome, visit.data?.visitOutcome].filter(
+        (value) => value != null,
+      );
+      if (check === "cancel") {
         if (
-          (response.ok || response.status === 400) &&
-          failure.success &&
-          failure.data.error === "Visit not found"
+          visit.resolvedStatus !== "open" ||
+          outcomes.length ||
+          !["active", "pending", "holding"].includes(visit.visitStatus)
         )
-          return null;
-      } catch {
-        // Vendor errors and response bodies can contain sensitive data.
+          return "conflict";
+        return "open";
       }
-      throw new Error("Beluga visit lookup could not be verified.");
+      if (check === "expiry") {
+        if (outcomes.length || visit.visitStatus === "resolved" || visit.visitStatus === "admin")
+          return "conflict";
+        if (intake !== "unsubmitted") return "unverified";
+        if (visit.visitStatus === "canceled") return "canceled";
+        return visit.resolvedStatus === "open" ? "incomplete" : "conflict";
+      }
+      if (visit.visitStatus === "canceled") return outcomes.length ? "conflict" : "canceled";
+      if (visit.visitStatus === "resolved" && visit.resolvedStatus === "closed")
+        return outcomes.some((value) => value !== "referred") ? "conflict" : "resolved";
+      return "unverified";
+    },
+    async read(masterId: string, signal?: AbortSignal) {
+      const visit = await lookup(masterId, signal);
+      if (!visit) return null;
+      const { data, visitStatus, resolvedStatus } = visit;
+      const intake = intakeStatus(data);
+      return {
+        intake,
+        syncRequired: readbackSyncRequired(data),
+        booking: bookingStatus(data, intake !== "unknown"),
+        formStatus:
+          visitStatus === "resolved" || visitStatus === "canceled"
+            ? "closed"
+            : (resolvedStatus ?? "unknown"),
+      } as const;
     },
   };
 }

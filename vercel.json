@@ -3,6 +3,10 @@
   "framework": "tanstack-start",
   "crons": [
     {
+      "path": "/api/cron/checkout-refunds",
+      "schedule": "*/5 * * * *"
+    },
+    {
       "path": "/api/cron/intake-reminders",
       "schedule": "0 * * * *"
     }
