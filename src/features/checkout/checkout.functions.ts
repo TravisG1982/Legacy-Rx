@@ -216,9 +216,11 @@ export const readCheckout = createServerFn({ method: "POST" })
       refundFailed: progress?.refund_failed ?? false,
       cancellationRequested: progress?.cancellation_requested ?? false,
       intakeSubmitted,
+      consultationCompleted: Boolean(progress?.consultation_completed),
+      prescriptionWritten: Boolean(progress?.prescription_written),
       intakeNeedsReview,
       canContinueIntake: intakePending && !intakeNeedsReview,
-      bookingStatus: active ? visit.booking : null,
+      bookingStatus: active && !intakeNeedsReview ? visit.booking : null,
     };
   });
 

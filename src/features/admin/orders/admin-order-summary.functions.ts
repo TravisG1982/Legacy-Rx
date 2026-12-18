@@ -1,24 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-
-export type SummaryPeriod = { from: string; through: string };
-
-const easternDate = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-});
-
-export function recentSummaryPeriod(days: number, now = new Date()): SummaryPeriod {
-  const parts = easternDate.formatToParts(now);
-  const through = ["year", "month", "day"]
-    .map((field) => parts.find(({ type }) => type === field)?.value)
-    .join("-");
-  const start = new Date(through + "T00:00:00Z");
-  start.setUTCDate(start.getUTCDate() - days + 1);
-  return { from: start.toISOString().slice(0, 10), through };
-}
+import type { ReportPeriod } from "./report-period";
 
 const periodSchema = z
   .object({ from: z.string().date(), through: z.string().date() })
@@ -47,7 +29,7 @@ const summarySchema = z.object({
 });
 
 export const getAdminOrderSummary = createServerFn({ method: "POST" })
-  .validator((input: SummaryPeriod) => input)
+  .validator((input: ReportPeriod) => input)
   .handler(async ({ data }) => {
     const { setResponseHeader } = await import("@tanstack/react-start/server");
     const { requireAdminAccess, validateAdminInput, auditAdminAction } =

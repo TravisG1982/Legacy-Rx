@@ -4,6 +4,7 @@ import { useState } from "react";
 import { getMyOrderReceipt, getMyOrders } from "./account.functions";
 import { AccountOrdersPanel } from "./AccountOrdersPanel";
 import { AccountConsultationBooking } from "@/features/checkout/ConsultationBooking";
+import { useCheckoutRedirect } from "@/features/checkout/use-checkout-redirect";
 import { ClinicalProgress, PaymentProgress } from "@/features/orders/OrderProgress";
 import { FulfillmentProgress } from "@/features/orders/FulfillmentProgress";
 import { orderMoney } from "@/features/orders/order-progress";
@@ -44,40 +45,39 @@ function AccountOrders({ initial, userId }: { initial: AccountOrdersData; userId
       )}
       {orders?.length === 0 && <p className="lx-muted">No orders yet.</p>}
       {orders?.map((o) => (
-        <div
-          key={o.order_number}
-          className="account-order"
-          style={{
-            padding: "10px 0",
-            borderTop: "1px solid var(--border, #eee)",
-          }}
-        >
+        <div key={o.order_number} className="account-order border-t border-line py-4">
           <div>
-            <div style={{ fontWeight: 600 }}>{o.product_name}</div>
-            <div className="lx-muted" style={{ fontSize: ".8rem" }}>
+            <div className="font-semibold">{o.product_name}</div>
+            <div className="lx-muted text-xs">
               #{o.order_number} · {accountOrderDate.format(new Date(o.created_at))}
             </div>
           </div>
           <div className="account-order-summary">
             <div>{orderMoney.format(o.total)}</div>
-            <div className="lx-muted" style={{ fontSize: ".85rem" }}>
+            <div className="lx-muted text-sm">
               <PaymentProgress order={o} fallback={orderStatusMessage(o.status)} />
               <ClinicalProgress order={o} />
               <FulfillmentProgress order={o} />
             </div>
-            {o.receiptOrderId && (
-              <OrderReceiptButton orderId={o.receiptOrderId} orderNumber={o.order_number} />
-            )}
-            {o.intakeOrderId && (
-              <Link
-                className="mt-2 block text-sm underline"
-                to="/checkout/result"
-                search={{ order: o.intakeOrderId }}
-              >
-                Complete Intake
-              </Link>
-            )}
             {o.bookingOrderId && <AccountConsultationBooking orderId={o.bookingOrderId} />}
+            {o.checkoutOrderId && (
+              <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 sm:justify-end">
+                {o.receiptOrderId && (
+                  <OrderReceiptButton orderId={o.receiptOrderId} orderNumber={o.order_number} />
+                )}
+                <Link
+                  className="inline-flex min-h-10 items-center text-sm font-semibold underline underline-offset-4"
+                  to="/checkout/result"
+                  search={{ order: o.checkoutOrderId }}
+                >
+                  {o.payment_status === "pending"
+                    ? "Resume checkout"
+                    : o.intakeOrderId
+                      ? "Continue intake"
+                      : "View status"}
+                </Link>
+              </div>
+            )}
           </div>
         </div>
       ))}
@@ -93,6 +93,7 @@ const accountOrderDate = new Intl.DateTimeFormat(undefined, {
 
 function OrderReceiptButton({ orderId, orderNumber }: { orderId: string; orderNumber: string }) {
   const getReceipt = useServerFn(getMyOrderReceipt);
+  const redirect = useCheckoutRedirect();
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState(false);
 
@@ -101,7 +102,7 @@ function OrderReceiptButton({ orderId, orderNumber }: { orderId: string; orderNu
     setError(false);
     try {
       const { url } = await getReceipt({ data: { orderId } });
-      window.location.assign(url);
+      redirect(url);
     } catch {
       setError(true);
     } finally {
@@ -113,12 +114,14 @@ function OrderReceiptButton({ orderId, orderNumber }: { orderId: string; orderNu
     <>
       <button
         type="button"
-        className="mt-2 text-sm underline"
+        className="relative min-h-10 text-sm underline underline-offset-4"
         disabled={opening}
+        aria-busy={opening}
         aria-label={`View receipt for order #${orderNumber}`}
         onClick={() => void openReceipt()}
       >
-        {opening ? "Opening receipt…" : "View receipt"}
+        <span className={opening ? "invisible" : undefined}>View receipt</span>
+        {opening && <span className="absolute inset-0 grid place-items-center">Opening…</span>}
       </button>
       {error && (
         <p role="alert" className="mt-1 text-sm">

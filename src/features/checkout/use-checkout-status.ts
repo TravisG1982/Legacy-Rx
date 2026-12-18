@@ -10,7 +10,8 @@ import { getStripeTestOrderStatus } from "./stripe-test-checkout.functions";
 type Checkout = Awaited<ReturnType<typeof readCheckout>>;
 // Historical Stripe receipts have only the order number and payment status.
 type Receipt = Awaited<ReturnType<typeof getStripeTestOrderStatus>>;
-type CheckoutStatus = Pick<Receipt, "orderNumber" | "status"> & Partial<Omit<Checkout, "status">>;
+export type CheckoutStatus = Pick<Receipt, "orderNumber" | "status"> &
+  Partial<Omit<Checkout, "status">>;
 export type BookingStatus = NonNullable<Checkout["bookingStatus"]>;
 const FAST_POLL_LIMIT = 15;
 
@@ -111,5 +112,13 @@ export function useCheckoutStatus({
     setState((current) => (current?.bookingStatus ? { ...current, bookingStatus } : current));
   }
 
-  return { state, setState, refresh, pause, updateBooking, unavailable: error && !state };
+  return {
+    state,
+    setState,
+    refresh,
+    pause,
+    updateBooking,
+    unavailable: error && !state,
+    stale: error && Boolean(state),
+  };
 }

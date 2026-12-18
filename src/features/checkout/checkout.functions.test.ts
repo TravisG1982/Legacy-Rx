@@ -1160,6 +1160,8 @@ it.each(["consultation_completed", "prescription_written"])(
     expect((await read()).result).toMatchObject({
       intakeSubmitted: false,
       canContinueIntake: false,
+      consultationCompleted: milestone === "consultation_completed",
+      prescriptionWritten: milestone === "prescription_written",
     });
     expect((await intake()).result).toEqual({ state: "review" });
     expect(mocks.visit).not.toHaveBeenCalled();
@@ -1231,12 +1233,13 @@ it("skips reconciliation for unauthorized access and orders with a refund in fli
   expect(mocks.reconcile).not.toHaveBeenCalled();
 });
 
-it("returns a support state when creation cannot be retried", async () => {
-  mocks.reconcile.mockResolvedValueOnce({ intake: "retry_exhausted", booking: null });
+it("withholds booking and intake actions when creation cannot be retried", async () => {
+  mocks.reconcile.mockResolvedValueOnce({ intake: "retry_exhausted", booking: "available" });
   expect((await read()).result).toMatchObject({
     status: "paid",
     intakeNeedsReview: true,
     canContinueIntake: false,
+    bookingStatus: null,
   });
   mocks.visit.mockResolvedValueOnce({ status: "retry_exhausted", formLink: null });
   expect((await intake()).result).toEqual({ state: "retry_exhausted" });

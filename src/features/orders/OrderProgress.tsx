@@ -1,3 +1,4 @@
+import { OrderStatusDetails } from "./OrderStatusDetails";
 import { orderMoney, type OrderProgressData } from "@/features/orders/order-progress";
 
 const paymentLabels: Record<string, string> = {
@@ -57,11 +58,19 @@ export function ClinicalProgress({ order, staff }: { order: OrderProgressData; s
 
   if (!milestones.length)
     return staff ? <span className="lx-muted">No clinical update</span> : null;
-  return (
+  const list = (
     <ul aria-label="Clinical updates" className="text-sm lx-muted">
       {milestones.map((message) => (
         <li key={message}>{message}</li>
       ))}
     </ul>
   );
+  if (staff && milestones.length > 1) {
+    return (
+      <OrderStatusDetails label={milestones[milestones.length - 1]} title="Clinical updates">
+        {list}
+      </OrderStatusDetails>
+    );
+  }
+  return list;
 }

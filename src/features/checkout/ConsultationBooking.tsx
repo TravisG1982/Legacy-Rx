@@ -1,4 +1,5 @@
 import { useServerFn } from "@tanstack/react-start";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useState } from "react";
 import { openCheckoutBooking } from "./checkout.functions";
 import { useCheckoutRedirect } from "./use-checkout-redirect";
@@ -9,6 +10,14 @@ export function AccountConsultationBooking({ orderId }: { orderId: string }) {
     order: orderId,
     retryInitialRead: true,
   });
+  if (!state && !unavailable) {
+    return (
+      <div role="status" className="mt-2 flex h-6 items-center sm:justify-end">
+        <span className="sr-only">Checking appointment…</span>
+        <Skeleton className="h-4 w-40 max-w-full" />
+      </div>
+    );
+  }
   if (!state?.bookingStatus && !unavailable) return null;
   return (
     <div className="mt-2">
@@ -82,7 +91,7 @@ export function ConsultationBooking({
       )}
       <button
         type="button"
-        className={compact ? "text-sm underline" : "btn btn-ghost"}
+        className={compact ? "min-h-6 text-sm underline" : "btn btn-ghost"}
         disabled={disabled || checking}
         aria-busy={checking}
         onClick={() => void schedule()}
