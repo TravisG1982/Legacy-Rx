@@ -2,6 +2,7 @@ import { useRouterState } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { LoadingState } from "@/components/PageLoading";
 import { Skeleton } from "@/components/ui/skeleton";
+import { AdminOrderSummary } from "./orders/AdminOrderSummary";
 import { AdminWorkspace } from "./AdminWorkspace";
 import { isAdminSectionPath, type AdminSectionPath } from "./admin-navigation";
 
@@ -26,44 +27,45 @@ function TablePlaceholder({ minWidth, columns }: { minWidth: string; columns: nu
   );
 }
 
-function MetricPlaceholders({ count }: { count: number }) {
-  return (
-    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-      {Array.from({ length: count }, (_, item) => (
-        <Skeleton key={item} className="h-16 rounded-md" />
-      ))}
-    </div>
-  );
-}
-
 function OrdersPending() {
   return (
     <>
       <h1 className="mb-5 text-2xl font-semibold">Orders</h1>
-      <LoadingState label="Loading orders" className="space-y-5">
-        <div className="space-y-3 rounded-lg border border-line bg-white p-4">
-          <Skeleton className="h-6 w-32" />
-          <div className="flex flex-wrap gap-3">
-            <Skeleton className="h-14 w-24 rounded-full" />
-            <Skeleton className="h-14 w-32 rounded-full" />
-            <Skeleton className="h-14 w-32 rounded-full" />
-            <Skeleton className="h-14 w-32" />
-            <Skeleton className="h-14 w-32" />
-            <Skeleton className="h-14 w-32 rounded-full" />
+      <AdminOrderSummary initialPeriod={{ from: "", through: "" }} />
+      <LoadingState label="Loading orders">
+        <div className="order-toolbar mb-4">
+          <div className="grid grid-cols-[1fr_1.5fr] gap-3 sm:grid-cols-[minmax(0,1fr)_7rem_15rem] sm:gap-4">
+            {["col-span-2 sm:col-span-1", "", ""].map((span, i) => (
+              <div key={i} className={span}>
+                <Skeleton className="mb-1.5 h-5 w-3/5" />
+                <Skeleton className="h-[42px] rounded-lg" />
+              </div>
+            ))}
           </div>
-          <Skeleton className="h-5 w-40" />
-          <MetricPlaceholders count={8} />
-          <Skeleton className="h-5 w-3/4" />
-          <Skeleton className="h-6 w-32" />
-          <Skeleton className="h-5 w-4/5" />
-          <MetricPlaceholders count={4} />
+          <div className="flex w-full max-w-88 gap-2 sm:gap-3 lg:w-88">
+            {[0, 1, 2].map((id) => (
+              <Skeleton key={id} className="h-[42px] flex-1 rounded-full" />
+            ))}
+          </div>
         </div>
-        <div className="flex flex-wrap gap-3">
-          <Skeleton className="h-10 min-w-40 flex-1" />
-          <Skeleton className="h-10 w-32" />
-          <Skeleton className="h-10 w-24 rounded-full" />
+        <div className="hidden lg:block">
+          <TablePlaceholder minWidth="0" columns={7} />
         </div>
-        <TablePlaceholder minWidth="60rem" columns={8} />
+        <div className="grid gap-3 lg:hidden">
+          {[0, 1].map((id) => (
+            <div
+              key={id}
+              className="grid grid-cols-2 gap-3 rounded-xl border border-line bg-white p-4"
+            >
+              <Skeleton className="h-10" />
+              <Skeleton className="h-9 w-20 justify-self-end" />
+              <Skeleton className="col-span-2 h-5 w-3/5" />
+              {[0, 1, 2, 3].map((field) => (
+                <Skeleton key={field} className="h-14" />
+              ))}
+            </div>
+          ))}
+        </div>
       </LoadingState>
     </>
   );

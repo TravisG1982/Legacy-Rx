@@ -38,7 +38,7 @@ export function PaymentReview({
           required
           checked={accepted}
           disabled={disabled}
-          className="mt-0.5 size-5 shrink-0 accent-burgundy"
+          className="mt-0.5 size-5 shrink-0"
           onChange={(event) => setAccepted(event.currentTarget.checked)}
         />
         I have read and acknowledge the cancellation and refund policy.

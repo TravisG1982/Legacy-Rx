@@ -12,13 +12,12 @@ export function FunnelShell({
   title,
   children,
 }: {
-  pct: number;
+  pct?: number;
   wide?: boolean;
   hideTrust?: boolean;
   title?: string;
   children: ReactNode;
 }) {
-  const { semaText } = useFromPrices();
   return (
     <div className="funnel">
       <div className="funnel-logo">
@@ -30,14 +29,7 @@ export function FunnelShell({
           <Wordmark />
         </Link>
       </div>
-      <div className="offer-banner">
-        <span className="pill">FLAT PRICING</span>
-        From {semaText}/mo · Free shipping
-      </div>
-
-      <div className="funnel-progress">
-        <div style={{ width: `${pct}%` }} />
-      </div>
+      {pct !== undefined && <FunnelProgress pct={pct} />}
       <div className={wide ? "funnel-card wide" : "funnel-card"}>
         {title && <h2 className="qcard-title">{title}</h2>}
         {children}
@@ -73,5 +65,20 @@ export function FunnelLoading({ label }: { label: string }) {
       <Skeleton className="h-4 w-1/2 max-w-52" />
       <Skeleton className="h-12 w-full max-w-56 rounded-full" />
     </LoadingState>
+  );
+}
+
+function FunnelProgress({ pct }: { pct: number }) {
+  const { semaText } = useFromPrices();
+  return (
+    <>
+      <div className="offer-banner">
+        <span className="pill">FLAT PRICING</span>
+        From {semaText}/mo · Free shipping
+      </div>
+      <div className="funnel-progress">
+        <div style={{ width: `${pct}%` }} />
+      </div>
+    </>
   );
 }

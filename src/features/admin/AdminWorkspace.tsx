@@ -21,9 +21,11 @@ export function AdminWorkspace({
           <Link to="/admin" className="text-xl font-semibold text-burgundy-deep">
             LegacyRX Admin
           </Link>
-          <div className="flex flex-wrap items-center gap-3 sm:gap-4">
+          <div className="flex flex-wrap items-center gap-2">
             <BackToSiteLink />
-            {accountAction ?? <Skeleton className="h-14 w-40 rounded-full" aria-hidden="true" />}
+            {accountAction ?? (
+              <Skeleton className="h-[42px] w-28 rounded-full" aria-hidden="true" />
+            )}
           </div>
           <nav
             aria-label="Admin sections"
@@ -36,11 +38,8 @@ export function AdminWorkspace({
                   to={to}
                   preload={false}
                   activeOptions={{ exact: true }}
-                  className="border-b-2 border-transparent px-1 py-3 text-sm font-medium whitespace-nowrap text-burgundy-deep"
-                  activeProps={{
-                    className: "border-burgundy font-semibold",
-                    "aria-current": "page",
-                  }}
+                  className="border-b-2 border-transparent px-1 py-3 text-sm font-medium whitespace-nowrap text-burgundy-deep aria-[current=page]:border-burgundy aria-[current=page]:font-semibold"
+                  activeProps={{ "aria-current": "page" }}
                 >
                   {label}
                 </Link>

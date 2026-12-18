@@ -1,26 +1,27 @@
+import { Skeleton } from "@/components/ui/skeleton";
+import { ChevronDown } from "lucide-react";
+import type { ReportPeriod } from "./report-period";
+import { ReportDates } from "./ReportDates";
 import { useServerFn } from "@tanstack/react-start";
 import { useState, type FormEvent } from "react";
-import {
-  getAdminOrderSummary,
-  recentSummaryPeriod,
-  type SummaryPeriod,
-} from "@/features/admin/orders/admin-order-summary.functions";
+import { getAdminOrderSummary } from "@/features/admin/orders/admin-order-summary.functions";
 import { orderMoney } from "@/features/orders/order-progress";
 
 type Summary = Awaited<ReturnType<typeof getAdminOrderSummary>>;
+const money = (cents: number) => orderMoney.format(cents / 100);
 export function AdminOrderSummary({
   initial,
   initialPeriod,
 }: {
-  initial: Summary | null;
-  initialPeriod: SummaryPeriod;
+  initial?: Summary | null;
+  initialPeriod: ReportPeriod;
 }) {
   const getSummary = useServerFn(getAdminOrderSummary);
   const [period, setPeriod] = useState(initialPeriod);
   const [result, setResult] = useState({ period: initialPeriod, summary: initial });
   const [busy, setBusy] = useState(false);
 
-  async function load(next: SummaryPeriod) {
+  async function load(next: ReportPeriod) {
     setPeriod(next);
     setBusy(true);
     try {
@@ -38,124 +39,118 @@ export function AdminOrderSummary({
   }
 
   const { summary } = result;
-  const counts = summary
-    ? ([
-        ["Orders", summary.orders],
-        ["Stripe paid orders", summary.stripePaid],
-        ["Stripe unpaid orders", summary.stripeUnpaid],
-        ["Stripe awaiting payment", summary.stripeAwaitingPayment],
-        ["Paid, intake unconfirmed", summary.intakeUnconfirmed],
-        ["Submitted, consultation outcome unconfirmed", summary.intakesAwaitingOutcome],
-        ["Approved consultations", summary.approved],
-        ["Referred consultations", summary.referred],
-        ["Canceled orders", summary.canceled],
-        ["Awaiting fulfillment", summary.awaitingFulfillment],
-        ["In fulfillment", summary.inFulfillment],
-        ["Shipped", summary.shipped],
-        ["Delivered", summary.delivered],
-        ["Delivery issue", summary.deliveryFailed],
-      ] as const)
-    : [];
-  const financials = summary
-    ? ([
-        ["Gross sales", orderMoney.format(summary.grossCents / 100)],
-        ["Net after refunds", orderMoney.format(summary.netCents / 100)],
-        ["Refunds", summary.refunds],
-        ["Refund total", orderMoney.format(summary.refundedCents / 100)],
-      ] as const)
-    : [];
-
+  const pending = initial === undefined;
   return (
     <section
-      className="mb-5 rounded-lg border border-line bg-white p-4"
       aria-labelledby="order-summary"
+      aria-busy={busy || pending}
+      className="mb-5 rounded-2xl border border-ink/15 bg-white p-4 sm:p-5"
     >
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <h2 id="order-summary" className="m-0 text-lg font-semibold">
-          Order summary
-        </h2>
-        {busy && (
-          <span role="status" className="lx-muted text-sm">
-            Updating…
-          </span>
-        )}
-      </div>
-      <form className="flex flex-wrap items-end gap-3" onSubmit={submit}>
-        {(
-          [
-            [1, "Today"],
-            [7, "Last 7 days"],
-            [30, "Last 30 days"],
-          ] as const
-        ).map(([days, label]) => (
-          <button
-            key={days}
-            type="button"
-            className="btn btn-ghost"
-            disabled={busy}
-            onClick={() => void load(recentSummaryPeriod(days))}
-          >
-            {label}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="w-52 max-w-full">
+          <h2 id="order-summary" className="m-0 text-lg font-semibold">
+            Customer overview
+          </h2>
+          <div className="mt-1 text-xs font-medium text-ink/75" role="status">
+            {pending ? (
+              <Skeleton className="h-4 w-32" />
+            ) : busy ? (
+              "Updating…"
+            ) : result.period.from === result.period.through ? (
+              result.period.from + " (ET)"
+            ) : (
+              result.period.from + " – " + result.period.through + " (ET)"
+            )}
+          </div>
+        </div>
+        <form className="flex min-w-0 flex-wrap items-end gap-3" onSubmit={submit}>
+          <ReportDates
+            period={period}
+            zone="ET"
+            disabled={busy || pending}
+            onChange={setPeriod}
+            onPreset={load}
+          />
+          <button type="submit" className="btn btn-ghost" disabled={busy || pending}>
+            Apply
           </button>
-        ))}
-        <label className="grid gap-1.5 text-sm">
-          From (ET)
-          <input
-            className="rounded-md border border-line px-3 py-2"
-            type="date"
-            required
-            value={period.from}
-            max={period.through || undefined}
-            onChange={(event) => setPeriod({ ...period, from: event.target.value })}
-          />
-        </label>
-        <label className="grid gap-1.5 text-sm">
-          Through (ET)
-          <input
-            className="rounded-md border border-line px-3 py-2"
-            type="date"
-            required
-            value={period.through}
-            min={period.from || undefined}
-            onChange={(event) => setPeriod({ ...period, through: event.target.value })}
-          />
-        </label>
-        <button type="submit" className="btn btn-ghost" disabled={busy}>
-          Apply dates
-        </button>
-      </form>
-      {!busy && !summary && (
-        <p role="alert" className="mt-3 text-sm">
-          Could not load the summary. Please try again.
-        </p>
-      )}
-      {summary && (
-        <>
-          <p className="mt-4 text-sm lx-muted">
-            {result.period.from} to {result.period.through} (ET)
-          </p>
-          <dl className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {counts.map(([label, value]) => (
-              <div key={label} className="rounded-md border border-line px-3 py-2">
-                <dt className="text-sm lx-muted">{label}</dt>
-                <dd className="text-lg font-semibold">{value}</dd>
-              </div>
-            ))}
-          </dl>
-          <h3 className="mt-4 font-semibold">Stripe live activity</h3>
-          <p className="text-sm lx-muted">
-            Sales and refunds are counted on the day confirmation is recorded.
-          </p>
-          <dl className="mt-2 grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {financials.map(([label, value]) => (
-              <div key={label} className="rounded-md border border-line px-3 py-2">
-                <dt className="text-sm lx-muted">{label}</dt>
-                <dd className="text-lg font-semibold">{value}</dd>
-              </div>
-            ))}
-          </dl>
-        </>
-      )}
+        </form>
+      </div>
+      <SummaryMetrics summary={summary} />
     </section>
+  );
+}
+
+function SummaryMetrics({ summary }: { summary?: Summary | null }) {
+  const primary = [
+    ["Orders", summary?.orders],
+    ["Awaiting fulfillment", summary?.awaitingFulfillment],
+    ["Net after refunds", summary && money(summary.netCents)],
+    ["Refund total", summary && money(summary.refundedCents)],
+  ] as const;
+  return (
+    <>
+      <dl className="my-4 grid grid-cols-2 gap-2 lg:grid-cols-4">
+        {primary.map(([label, value]) => (
+          <div
+            key={label}
+            className="min-w-0 rounded-xl border border-ink/20 bg-white px-2 py-3 min-[380px]:px-3 sm:px-4"
+          >
+            <dt className="text-sm font-medium text-ink/80">{label}</dt>
+            <dd className="mt-1 flex min-h-[1lh] items-center text-[clamp(1rem,4.4vw,1.25rem)] font-semibold wrap-anywhere text-ink tabular-nums sm:text-2xl">
+              {summary === null ? "—" : (value ?? <Skeleton className="h-[1em] w-3/5" />)}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      {summary === null ? (
+        <p role="alert" className="m-0 text-sm">
+          Could not load the summary. Try again.
+        </p>
+      ) : summary ? (
+        <AdditionalMetrics summary={summary} />
+      ) : (
+        <Skeleton className="h-5 w-24" />
+      )}
+    </>
+  );
+}
+
+function AdditionalMetrics({ summary }: { summary: Summary }) {
+  const details = [
+    ["Stripe paid", summary.stripePaid],
+    ["Stripe unpaid", summary.stripeUnpaid],
+    ["Awaiting payment", summary.stripeAwaitingPayment],
+    ["Canceled", summary.canceled],
+    ["Intake unconfirmed", summary.intakeUnconfirmed],
+    ["Awaiting consultation outcome", summary.intakesAwaitingOutcome],
+    ["Approved", summary.approved],
+    ["Referred", summary.referred],
+    ["In fulfillment", summary.inFulfillment],
+    ["Shipped", summary.shipped],
+    ["Delivered", summary.delivered],
+    ["Delivery issues", summary.deliveryFailed],
+    ["Gross sales", money(summary.grossCents)],
+    ["Refunds", summary.refunds],
+  ] as const;
+  return (
+    <details className="group text-sm">
+      <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded font-medium">
+        <ChevronDown aria-hidden="true" className="size-4 group-open:rotate-180" />
+        All metrics
+      </summary>
+      <dl className="mt-3 grid gap-x-8 text-ink/80 sm:grid-cols-2 lg:grid-cols-3">
+        {details.map(([label, value]) => (
+          <div key={label} className="flex justify-between gap-3 border-t border-line py-2">
+            <dt>{label}</dt>
+            <dd className="font-semibold text-ink tabular-nums">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="m-0 mt-2 text-xs text-muted-foreground">
+        Live Stripe sales and refunds count on the day they’re confirmed. Sandbox activity is
+        excluded.
+      </p>
+    </details>
   );
 }

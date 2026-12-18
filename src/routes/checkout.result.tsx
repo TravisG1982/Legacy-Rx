@@ -19,7 +19,7 @@ export const Route = createFileRoute("/checkout/result")({
   staticData: { layout: "funnel" },
   head: () => ({
     meta: [
-      { title: "Payment status - LegacyRX" },
+      { title: "Order status - LegacyRX" },
       { name: "robots", content: "noindex, nofollow" },
       // Legacy receipt URLs can contain an access token.
       { name: "referrer", content: "no-referrer" },

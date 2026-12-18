@@ -1,7 +1,10 @@
 import { Link, getRouteApi } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState, type ReactNode } from "react";
-import { FunnelLoading, FunnelShell } from "@/components/layout/FunnelShell";
+import { LoadingState } from "@/components/PageLoading";
+import { Skeleton } from "@/components/ui/skeleton";
+import { CheckoutProgress } from "./CheckoutProgress";
+import { FunnelShell } from "@/components/layout/FunnelShell";
 import { useSessionUserId } from "@/features/auth/use-session-user-id";
 import { useCheckoutRedirect } from "./use-checkout-redirect";
 import { useCheckoutStatus } from "./use-checkout-status";
@@ -38,7 +41,7 @@ export function CheckoutResultRoute() {
 
 function PaymentStatusShell({ children }: { children: ReactNode }) {
   return (
-    <FunnelShell pct={100} wide title="Payment status">
+    <FunnelShell hideTrust>
       <div className="checkout-status">{children}</div>
     </FunnelShell>
   );
@@ -47,13 +50,36 @@ function PaymentStatusShell({ children }: { children: ReactNode }) {
 export function CheckoutResultPending() {
   return (
     <PaymentStatusShell>
-      <FunnelLoading label="Checking payment status" />
+      <LoadingState label="Checking order status" className="grid min-w-0 gap-5">
+        <div>
+          <Skeleton className="h-8 w-40" />
+          <Skeleton className="mt-1 h-5 w-32" />
+        </div>
+        <ol className="checkout-track">
+          {[0, 1, 2].map((step) => (
+            <li key={step}>
+              <span />
+              <Skeleton className="mx-auto h-4 w-20 max-w-full max-[32rem]:mx-0" />
+            </li>
+          ))}
+        </ol>
+        <div className="space-y-2">
+          <Skeleton className="h-8 w-2/3" />
+          <Skeleton className="h-5 w-full" />
+          <Skeleton className="h-5 w-1/2" />
+        </div>
+        <Skeleton className="h-11 w-52 max-w-full rounded-full" />
+        <div className="space-y-3 border-t border-line pt-4">
+          <Skeleton className="h-4 w-4/5" />
+          <Skeleton className="h-5 w-48 max-w-full" />
+        </div>
+      </LoadingState>
     </PaymentStatusShell>
   );
 }
 
 function CheckoutResult({ o, t, order, cancelled, guest }: CheckoutSearch & { guest: boolean }) {
-  const { state, setState, refresh, pause, updateBooking, unavailable } = useCheckoutStatus({
+  const { state, setState, refresh, pause, updateBooking, unavailable, stale } = useCheckoutStatus({
     order,
     o,
     t,
@@ -61,19 +87,21 @@ function CheckoutResult({ o, t, order, cancelled, guest }: CheckoutSearch & { gu
   const redirect = useCheckoutRedirect();
   const resume = useServerFn(resumeCheckout);
   const intake = useServerFn(openCheckoutIntake);
+  const [retrying, setRetrying] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [pendingAction, setPendingAction] = useState<"resume" | "intake" | "booking" | null>(null);
+  const busy = pendingAction !== null;
   const [recoveryMed, setRecoveryMed] = useState<CheckoutMed | null>(null);
 
-  function setPending(value: boolean) {
-    pause(value);
-    setBusy(value);
+  function setPending(action: typeof pendingAction) {
+    pause(action !== null);
+    setPendingAction(action);
   }
 
   async function act(action: "resume" | "intake", review?: CheckoutReview) {
     if (!order || busy) return;
     const data = { orderId: order };
-    setPending(true);
+    setPending(action);
     setActionError(null);
     let recheck = action === "resume";
     try {
@@ -109,7 +137,13 @@ function CheckoutResult({ o, t, order, cancelled, guest }: CheckoutSearch & { gu
         setActionError("We’re confirming your visit. Try opening the form again shortly.");
       } else {
         setState(
-          (current) => current && { ...current, intakeNeedsReview: true, canContinueIntake: false },
+          (current) =>
+            current && {
+              ...current,
+              intakeNeedsReview: true,
+              canContinueIntake: false,
+              bookingStatus: null,
+            },
         );
       }
     } catch (failure) {
@@ -117,130 +151,172 @@ function CheckoutResult({ o, t, order, cancelled, guest }: CheckoutSearch & { gu
     } finally {
       pause(false);
       if (recheck) await refresh();
-      setBusy(false);
+      setPendingAction(null);
     }
   }
 
   if (!state && !unavailable) return <CheckoutResultPending />;
-  const refundedAmountCents = state?.refundedAmountCents ?? 0;
+
+  if (!state)
+    return (
+      <PaymentStatusShell>
+        <h1 className="text-2xl">Order unavailable</h1>
+        <p className="qsub" role="alert">
+          We couldn’t confirm access to this order. Try again or sign in with the email used at
+          checkout.
+        </p>
+        <button
+          className="btn btn-ghost min-w-32"
+          type="button"
+          disabled={retrying}
+          onClick={async () => {
+            setRetrying(true);
+            try {
+              await refresh();
+            } finally {
+              setRetrying(false);
+            }
+          }}
+        >
+          {retrying ? "Checking…" : "Try again"}
+        </button>
+        {order && guest && (
+          <a
+            className="ml-3 underline"
+            href={`/auth?next=${encodeURIComponent(`/checkout/result?order=${order}`)}`}
+          >
+            Sign in
+          </a>
+        )}
+      </PaymentStatusShell>
+    );
+
+  const refundedAmountCents = state.refundedAmountCents ?? 0;
+  const booking =
+    state.intakeSubmitted && state.bookingStatus === "scheduled" ? null : state.bookingStatus;
+
+  // Older Stripe test receipts contain payment data only.
+  if (!order)
+    return (
+      <PaymentStatusShell>
+        <h1 className="text-2xl">Payment status</h1>
+        <p className="qsub wrap-anywhere">Order {state.orderNumber}</p>
+        <p role="status">{MESSAGES[state.status] ?? "Status unavailable."}</p>
+      </PaymentStatusShell>
+    );
+
   return (
     <PaymentStatusShell>
-      {!state ? (
-        <p className="qsub" role="alert">
-          This order is not available.{" "}
-          {order && guest && (
-            <a href={`/auth?next=${encodeURIComponent(`/checkout/result?order=${order}`)}`}>
-              Sign in
-            </a>
-          )}
-        </p>
-      ) : (
-        <>
-          <p className="qsub wrap-anywhere">Order {state.orderNumber}</p>
-          <p className="qsub" role="status">
-            {cancelled && state.status === "pending_payment"
-              ? "You left Stripe Checkout."
-              : (MESSAGES[state.status] ?? "Status unavailable.")}
+      <div className="grid min-w-0 gap-5">
+        <header>
+          <h1 className="m-0 text-2xl">Order status</h1>
+          <p className="m-0 mt-1 text-sm wrap-anywhere text-muted-foreground">
+            Order #{state.orderNumber}
           </p>
-          {actionError && !state.intakeSubmitted && !state.cancellationRequested && (
-            <p className="qsub" role="alert">
-              {actionError}
-            </p>
-          )}
-          {order && state.refundStatus === "pending" && (
-            <p className="qsub">Awaiting refund confirmation.</p>
-          )}
-          {order && state.refundFailed && (
-            <p className="qsub" role="alert">
-              Stripe reported that a refund attempt failed.
-            </p>
-          )}
-          {order && state.intakeNeedsReview && (
-            <p className="qsub" role="status">
-              We couldn’t open your medical form. Please contact support with your order number.
-            </p>
-          )}
-          {order && state.status === "paid" && refundedAmountCents > 0 && (
-            <p className="qsub">
-              Partially refunded · {orderMoney.format(refundedAmountCents / 100)}
-            </p>
-          )}
-          {order && state.cancellationRequested && (
-            <p className="qsub" role="status">
-              We received a cancellation request for your visit.
-            </p>
-          )}
-          {order &&
-            state.status === "pending_payment" &&
-            (state.reviewAmountCents != null ? (
-              <>
-                <p className="qsub">
-                  Order total · {orderMoney.format(state.reviewAmountCents / 100)}
-                </p>
-                <PaymentReview
-                  key={state.reviewAmountCents}
-                  amountCents={state.reviewAmountCents}
-                  busy={busy}
-                  label="Resume checkout"
-                  onConfirm={(review) => void act("resume", review)}
-                />
-              </>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={() => void act("resume")}
-              >
-                Resume checkout
-              </button>
-            ))}
-          {order && (state.canContinueIntake || state.intakeSubmitted || state.bookingStatus) && (
-            <div className="checkout-steps">
-              {state.bookingStatus === "available" && (
-                <p className="checkout-guidance" role="status">
-                  {state.intakeSubmitted
-                    ? "Choose a time for your consultation."
-                    : "Complete both steps. You can return here to finish either one."}
-                </p>
-              )}
-              {state.intakeSubmitted && (
-                <p className="checkout-submitted" role="status">
-                  Medical form submitted.
-                </p>
-              )}
-              {state.canContinueIntake &&
-                (recoveryMed ? (
-                  <Link
-                    to="/qualify"
-                    search={{ med: recoveryMed, order }}
-                    className="btn btn-primary"
-                  >
-                    Confirm assessment details
-                  </Link>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={busy}
-                    onClick={() => void act("intake")}
-                  >
-                    {state.bookingStatus ? "Open medical form" : "Continue to medical form"}
-                  </button>
-                ))}
-              {state.bookingStatus && (
-                <ConsultationBooking
-                  orderId={order}
+        </header>
+        <CheckoutProgress order={state} leftCheckout={cancelled} stale={stale} />
+        {actionError && (state.status === "pending_payment" || state.canContinueIntake) && (
+          <p className="m-0 text-sm" role="alert">
+            {actionError}
+          </p>
+        )}
+        {state.refundFailed && state.status !== "refunded" && (
+          <p className="m-0 text-sm" role="alert">
+            A refund attempt failed. Please contact support with your order number.
+          </p>
+        )}
+        {refundedAmountCents > 0 && (
+          <p className="m-0 text-sm font-semibold">
+            {state.status === "refunded" ? "Refunded" : "Partially refunded"} ·{" "}
+            {orderMoney.format(refundedAmountCents / 100)}
+          </p>
+        )}
+        {state.status === "pending_payment" &&
+          (state.reviewAmountCents != null ? (
+            <>
+              <p className="m-0 font-semibold text-ink">
+                Order total · {orderMoney.format(state.reviewAmountCents / 100)}
+              </p>
+              <PaymentReview
+                key={state.reviewAmountCents}
+                amountCents={state.reviewAmountCents}
+                busy={busy}
+                label="Resume checkout"
+                onConfirm={(review) => void act("resume", review)}
+              />
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => void act("resume")}
+            >
+              {busy ? "Opening payment…" : "Resume checkout"}
+            </button>
+          ))}
+
+        {(state.canContinueIntake || booking) && (
+          <div className="checkout-steps">
+            {state.canContinueIntake &&
+              (recoveryMed ? (
+                <Link
+                  to="/qualify"
+                  search={{ med: recoveryMed, order }}
+                  className="btn btn-primary"
+                >
+                  Confirm details
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
                   disabled={busy}
-                  bookingStatus={state.bookingStatus}
-                  onStatus={updateBooking}
-                  onPendingChange={setPending}
-                />
-              )}
-            </div>
+                  onClick={() => void act("intake")}
+                >
+                  {pendingAction === "intake" ? "Checking…" : "Open medical form"}
+                </button>
+              ))}
+            {booking && (
+              <ConsultationBooking
+                orderId={order}
+                disabled={busy}
+                bookingStatus={booking}
+                onStatus={updateBooking}
+                onPendingChange={(checking) => setPending(checking ? "booking" : null)}
+              />
+            )}
+          </div>
+        )}
+        <footer className="mt-1 space-y-2 border-t border-line pt-4 text-sm text-muted-foreground">
+          {state.mode === "test" ? (
+            <p className="m-0">
+              Sandbox order. Bookmark this page to return with the same test account.
+            </p>
+          ) : (
+            <>
+              <p className="m-0">
+                {guest
+                  ? "Sign in or create an account with the email you used at checkout. Once verified, open My account → Orders to return here."
+                  : "You can return to this page from My account → Orders."}
+              </p>
+              <Link
+                to="/account"
+                className="inline-flex min-h-10 items-center font-semibold underline underline-offset-4"
+              >
+                {guest ? "Sign in to view orders" : "My orders"}
+              </Link>
+            </>
           )}
-        </>
-      )}
+          <Link
+            to="/contact-us"
+            search={{ subject: "order" }}
+            className="inline-flex min-h-10 items-center underline underline-offset-4"
+          >
+            Contact support
+          </Link>
+        </footer>
+      </div>
     </PaymentStatusShell>
   );
 }

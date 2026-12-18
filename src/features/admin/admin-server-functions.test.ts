@@ -27,6 +27,7 @@ const fixture = vi.hoisted(() => ({
   staffCalls: [] as Array<{ name: string; args: Record<string, unknown> }>,
   orderFilters: [] as Array<[operator: string, column: string, value: unknown]>,
   orderRanges: [] as Array<[number, number]>,
+  noteLookup: vi.fn(),
   orderRows: [] as Array<Record<string, unknown>>,
   belugaFilters: [] as Array<[operator: string, column: string, value: unknown]>,
   belugaRows: [] as Array<Record<string, unknown>>,
@@ -90,7 +91,11 @@ vi.mock("@/integrations/supabase/client.server", () => ({
         };
       if (table === "orders")
         return {
-          select: () => ({
+          select: (columns: string) => ({
+            in: (column: string, ids: string[]) => ({
+              limit: (limit: number, options: unknown) =>
+                fixture.noteLookup(columns, column, ids, limit, options),
+            }),
             eq: () => ({
               neq: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }),
             }),
@@ -371,6 +376,7 @@ beforeEach(() => {
   fixture.orderFilters.length = 0;
   fixture.orderRanges.length = 0;
   fixture.orderRows.length = 0;
+  fixture.noteLookup.mockReset().mockResolvedValue({ data: [], error: null });
   fixture.belugaFilters.length = 0;
   fixture.belugaRows.length = 0;
   fixture.belugaLookupFailed = false;
@@ -440,6 +446,9 @@ describe("direct admin server functions", () => {
     expect(outcome(await call("listAdminOrders"))).toEqual({
       orders: [],
       hasNextPage: false,
+      canManageNotes: false,
+      canExport: false,
+      canExportTransactions: false,
       sandboxAvailable: false,
       liveRefunds: false,
       visitDiagnosticsUnavailable: false,
@@ -447,6 +456,73 @@ describe("direct admin server functions", () => {
     expect((await call("listAdminStaff")).error).toBeTruthy();
     expect((await call("changeAdminStaff")).error).toBeTruthy();
     expect(fixture.staffCalls).toEqual([]);
+  });
+
+  it("refreshes action permissions and limits transaction exports to the connected Stripe mode", async () => {
+    const filter = { search: "", status: "all", page: 1 };
+    fixture.role = {
+      ...none,
+      view_orders: true,
+      manage_order_notes: true,
+      export_orders: true,
+      manage_order_refunds: true,
+    };
+    const refresh = async (sandbox = false) =>
+      outcome(await call("refreshAdminOrderProgress", { ...filter, sandbox }));
+    expect(await refresh()).toMatchObject({
+      page: { canManageNotes: true, canExport: true, canExportTransactions: true },
+    });
+    fixture.stripeMode = "test";
+    expect(await refresh()).toMatchObject({
+      page: { canExport: true, canExportTransactions: false },
+    });
+    expect(await refresh(true)).toMatchObject({
+      page: { canManageNotes: false, canExportTransactions: true },
+    });
+    fixture.role.manage_order_notes = false;
+    fixture.role.export_orders = false;
+    expect(await refresh()).toMatchObject({
+      page: { canManageNotes: false, canExport: false, canExportTransactions: false },
+    });
+    expect(await refresh(true)).toMatchObject({
+      page: { canExport: false, canExportTransactions: false },
+    });
+  });
+
+  it("checks just note presence for the visible customer orders with notes access", async () => {
+    fixture.role = { ...none, view_orders: true };
+    fixture.orderRows.push({ id: leadId }, { id: actorId });
+    expect((await call("listAdminOrders")).result).toMatchObject({
+      orders: [{ hasNotes: null }, { hasNotes: null }],
+    });
+    expect(fixture.noteLookup).not.toHaveBeenCalled();
+
+    fixture.role.manage_order_notes = true;
+    fixture.noteLookup.mockResolvedValueOnce({
+      data: [{ id: leadId, admin_order_notes: [{ order_id: leadId }] }],
+      error: null,
+    });
+    const result = await call("listAdminOrders");
+    expect(fixture.noteLookup).toHaveBeenCalledWith(
+      "id,admin_order_notes!inner(order_id)",
+      "id",
+      [leadId, actorId],
+      1,
+      { referencedTable: "admin_order_notes" },
+    );
+    expect(result.result).toMatchObject({ orders: [{ hasNotes: true }, { hasNotes: false }] });
+    expect(JSON.stringify(result.result)).not.toContain("admin_order_notes");
+
+    fixture.noteLookup.mockResolvedValueOnce({ data: null, error: new Error("Unavailable") });
+    expect((await call("listAdminOrders")).result).toMatchObject({
+      orders: [{ hasNotes: null }, { hasNotes: null }],
+    });
+    fixture.role.manage_order_refunds = true;
+    fixture.stripeMode = "test";
+    expect(
+      (await call("listAdminOrders", { search: "", status: "all", page: 1, sandbox: true })).result,
+    ).toMatchObject({ orders: [{ hasNotes: null }, { hasNotes: null }] });
+    expect(fixture.noteLookup).toHaveBeenCalledTimes(2);
   });
 
   it("filters paid orders with unconfirmed intake using the existing order permission", async () => {

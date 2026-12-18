@@ -1,13 +1,12 @@
+import { ArrowLeft } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { Wordmark } from "@/components/Brand";
 
 export function BackToSiteLink() {
   return (
-    <Link
-      to="/"
-      className="inline-flex min-h-11 items-center text-sm font-medium underline underline-offset-4"
-    >
+    <Link to="/" className="btn btn-ghost">
+      <ArrowLeft className="size-4" aria-hidden="true" />
       Back to site
     </Link>
   );

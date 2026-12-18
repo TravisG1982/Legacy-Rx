@@ -1,70 +1,107 @@
+import { Download } from "lucide-react";
+import { useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
-import { useState, type FormEvent } from "react";
-import {
-  exportAdminOrders,
-  type OrderExportFilter,
-} from "@/features/admin/orders/admin-order-export.functions";
+import { Dialog, DialogTrigger } from "@/components/ui/dialog";
 import { ORDER_FILTERS } from "@/features/orders/order-progress";
-import { downloadCsv } from "./download-csv";
+import { AdminStripeFinancialExport } from "./AdminStripeFinancialExport";
+import { exportAdminOrders, type OrderExportFilter } from "./admin-order-export.functions";
+import { ReportDates } from "./ReportDates";
+import { CsvExportForm } from "./CsvExportForm";
+import { OrderDialogContent } from "./OrderDialogContent";
+import type { AdminOrderPage } from "./admin-orders.functions";
 
-export function AdminOrderExport() {
+const reports = [
+  ["orders", "Customer orders"],
+  ["stripe_references", "Stripe order references"],
+  ["transactions", "Stripe transactions"],
+] as const;
+
+export function AdminOrderExport({
+  sandbox,
+  disabled,
+  canExportTransactions,
+}: Pick<AdminOrderPage, "canExportTransactions"> & { sandbox: boolean; disabled: boolean }) {
+  const [selectedReport, setSelectedReport] = useState<(typeof reports)[number][0]>("orders");
+  const available = reports.filter(([id]) => id !== "transactions" || canExportTransactions);
+  const report = sandbox
+    ? "transactions"
+    : (available.find(([id]) => id === selectedReport)?.[0] ?? "orders");
+  if (sandbox && !canExportTransactions) return null;
+  const selector = !sandbox && (
+    <label className="grid gap-1.5">
+      Report
+      <select
+        className="order-field"
+        value={report}
+        onChange={(event) => {
+          const option = available.find(([id]) => id === event.target.value);
+          if (option) setSelectedReport(option[0]);
+        }}
+      >
+        {available.map(([id, label]) => (
+          <option value={id} key={id}>
+            {label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+  return (
+    <Dialog>
+      <DialogTrigger asChild>
+        <button type="button" className="btn btn-ghost" disabled={disabled}>
+          <Download size={16} aria-hidden="true" />
+          Export
+        </button>
+      </DialogTrigger>
+      <OrderDialogContent
+        variant="export"
+        title="Export CSV"
+        description={
+          sandbox
+            ? "Stripe Sandbox transactions only."
+            : "Customer reports exclude Sandbox activity."
+        }
+      >
+        {report === "transactions" ? (
+          <AdminStripeFinancialExport sandbox={sandbox}>{selector}</AdminStripeFinancialExport>
+        ) : (
+          <OrderReport format={report}>{selector}</OrderReport>
+        )}
+      </OrderDialogContent>
+    </Dialog>
+  );
+}
+
+function OrderReport({
+  format,
+  children,
+}: React.PropsWithChildren<{ format: NonNullable<OrderExportFilter["format"]> }>) {
   const exportOrders = useServerFn(exportAdminOrders);
   const [filter, setFilter] = useState<OrderExportFilter>({ from: "", through: "", status: "all" });
-  const [busy, setBusy] = useState<NonNullable<OrderExportFilter["format"]>>();
-  const [error, setError] = useState("");
-
-  async function download(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy) return;
-    const submitter = (event.nativeEvent as SubmitEvent).submitter;
-    const format =
-      submitter instanceof HTMLButtonElement && submitter.value === "stripe_references"
-        ? "stripe_references"
-        : "orders";
-    setBusy(format);
-    setError("");
-    try {
-      const csv = await exportOrders({ data: { ...filter, format } });
-      downloadCsv(
-        csv,
-        `legacyrx-${format === "orders" ? "orders" : "stripe-references"}-${filter.from}-${filter.through}.csv`,
-      );
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not export orders.");
-    } finally {
-      setBusy(undefined);
-    }
-  }
+  const report = format === "orders" ? "orders" : "stripe-references";
 
   return (
-    <section className="mb-5 rounded-lg border border-line bg-white p-4" aria-label="Order export">
-      <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => void download(event)}>
-        <label className="grid gap-1.5 text-sm">
-          Export from (ET)
-          <input
-            className="rounded-md border border-line px-3 py-2"
-            type="date"
-            required
-            value={filter.from}
-            max={filter.through || undefined}
-            onChange={(event) => setFilter({ ...filter, from: event.target.value })}
-          />
-        </label>
-        <label className="grid gap-1.5 text-sm">
-          Export through (ET)
-          <input
-            className="rounded-md border border-line px-3 py-2"
-            type="date"
-            required
-            value={filter.through}
-            min={filter.from || undefined}
-            onChange={(event) => setFilter({ ...filter, through: event.target.value })}
-          />
-        </label>
-        <label className="grid gap-1.5 text-sm">
-          Export status
+    <CsvExportForm
+      key={format}
+      filename={`legacyrx-${report}-${filter.from}-${filter.through}.csv`}
+      getCsv={() =>
+        exportOrders({
+          data: { ...filter, format, status: format === "orders" ? filter.status : "all" },
+        })
+      }
+    >
+      {children}
+      <ReportDates
+        period={filter}
+        zone="ET"
+        onChange={(dates) => setFilter({ ...filter, ...dates })}
+      />
+      {format === "orders" ? (
+        <label className="grid gap-1.5">
+          Order status
           <select
-            className="rounded-md border border-line px-3 py-2"
+            className="order-field"
             value={filter.status}
             onChange={(event) => {
               const selected = ORDER_FILTERS.find(([value]) => value === event.target.value);
@@ -78,35 +115,20 @@ export function AdminOrderExport() {
             ))}
           </select>
         </label>
-        <button type="submit" className="btn btn-ghost" disabled={Boolean(busy)}>
-          {busy === "orders" ? "Exporting…" : "Export orders CSV"}
-        </button>
-        <button
-          type="submit"
-          className="btn btn-ghost"
-          disabled={Boolean(busy)}
-          value="stripe_references"
-        >
-          {busy === "stripe_references" ? "Exporting…" : "Export Stripe order references"}
-        </button>
-      </form>
-      <p className="lx-muted mt-2 text-sm">
-        For reconciliation, match the order references to the itemized{" "}
-        <a
-          href="https://dashboard.stripe.com/reports/balance"
-          target="_blank"
-          rel="noreferrer"
-          className="underline"
-        >
-          Stripe Balance report
-        </a>{" "}
-        by Payment Intent ID.
-      </p>
-      {error && (
-        <p role="alert" className="mt-2 text-sm">
-          {error}
+      ) : (
+        <p className="m-0 text-muted-foreground">
+          Match by Payment Intent ID in the{" "}
+          <a
+            href="https://dashboard.stripe.com/reports/balance"
+            target="_blank"
+            rel="noreferrer"
+            className="underline"
+          >
+            Stripe Balance report
+          </a>
+          .
         </p>
       )}
-    </section>
+    </CsvExportForm>
   );
 }

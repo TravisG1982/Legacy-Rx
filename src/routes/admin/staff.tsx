@@ -135,7 +135,6 @@ function StaffAccess({ staff }: { staff: Staff[] }) {
               <label className="flex items-center gap-2 text-sm" key={permission}>
                 <input
                   type="checkbox"
-                  className="accent-burgundy"
                   checked={permissions[permission]}
                   disabled={
                     (permission === "delete_leads" && !permissions.view_leads) ||

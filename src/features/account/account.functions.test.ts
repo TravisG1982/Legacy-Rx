@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   adminRoleError: false,
   adminRoleFilter: vi.fn(),
   signedIn: true,
+  accountFilter: vi.fn(),
   verifiedAccountEmail: vi.fn(),
   loadStripeOrderPayment: vi.fn(),
   stripeAccount: vi.fn(),
@@ -46,6 +47,10 @@ vi.mock("@/features/checkout/stripe-checkout-config.server", () => ({
 vi.mock("@/integrations/supabase/client.server", () => {
   const q: Record<string, unknown> = {};
   for (const m of ["eq", "ilike", "neq", "order"]) q[m] = () => q;
+  q["or"] = (criteria: string) => {
+    mocks.accountFilter(criteria);
+    return q;
+  };
   q["select"] = (cols: string) => {
     mocks.columns = cols;
     return q;
@@ -196,6 +201,7 @@ describe("account data (synthetic)", () => {
           status: "paid",
           payment_status: "paid",
           email: "Verified@Example.com",
+          checkoutOrderId: orderId,
           receiptOrderId: orderId,
           intakeOrderId: orderId,
           bookingOrderId: null,
@@ -204,6 +210,7 @@ describe("account data (synthetic)", () => {
           order_number: "LRX-3",
           payment_status: null,
           email: "verified@example.com",
+          checkoutOrderId: null,
           receiptOrderId: null,
           intakeOrderId: null,
           bookingOrderId: null,
@@ -214,6 +221,29 @@ describe("account data (synthetic)", () => {
     expect(mocks.columns).toContain("consultation_completed");
     expect(mocks.columns).not.toMatch(/fuzerx|stripe|payload|master_id/);
   });
+
+  it.each([
+    ["pending_payment", "pending", false],
+    ["authorized", "authorized", false],
+    ["cancelled", "released", false],
+    ["paid", "paid", true],
+    ["refunded", "refunded", true],
+  ])(
+    "returns a verified checkout link for %s without reopening a completed form",
+    async (status, payment_status, hasReceipt) => {
+      mocks.rows[0] = { ...mocks.rows[0], status, payment_status, intake_submitted: true };
+      const { result } = await callAccountFunction("getMyOrders");
+      expect(mocks.accountFilter).toHaveBeenCalledWith(
+        "status.neq.pending_payment,and(environment.eq.stripe_live,payment_status.eq.pending)",
+      );
+      expect(result.orders[0]).toMatchObject({
+        checkoutOrderId: orderId,
+        receiptOrderId: hasReceipt ? orderId : null,
+        intakeOrderId: null,
+      });
+      expect(result.orders[1].checkoutOrderId).toBeNull();
+    },
+  );
 
   it("offers booking after intake only to the verified patient and never embeds the URL in orders", async () => {
     mocks.rows[0] = { ...mocks.rows[0], intake_submitted: true };

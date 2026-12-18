@@ -77,7 +77,7 @@ function AdminLayout() {
         <button
           type="button"
           disabled={signingOut}
-          className="btn btn-ghost min-h-14 min-w-40"
+          className="btn btn-ghost min-w-28"
           onClick={() => void signOut()}
         >
           {signingOut ? "Signing out…" : "Sign out"}

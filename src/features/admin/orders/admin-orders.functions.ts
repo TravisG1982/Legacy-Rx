@@ -35,6 +35,8 @@ export const listAdminOrders = createServerFn({ method: "POST" })
   .validator((input: AdminOrderFilter) => input)
   .handler(({ data }) => readAdminOrderPage(data, false));
 
+export type AdminOrderPage = Awaited<ReturnType<typeof listAdminOrders>>;
+
 async function readAdminOrderPage(data: AdminOrderFilter, background: boolean) {
   const { setResponseHeader } = await import("@tanstack/react-start/server");
   const { AdminAccessDenied, requireAdminAccess, auditAdminAction, validateAdminInput } =
@@ -53,8 +55,8 @@ async function readAdminOrderPage(data: AdminOrderFilter, background: boolean) {
     data,
     orderFilter.parse,
   );
-  const sandboxAvailable =
-    actor.permissions.manage_order_refunds && stripeCheckoutMode() === "test";
+  const mode = stripeCheckoutMode();
+  const sandboxAvailable = actor.permissions.manage_order_refunds && mode === "test";
   if (sandbox && !sandboxAvailable) {
     await auditAdminAction(actor.userId, "view_sandbox_orders", "order", null, "denied");
     throw new AdminAccessDenied("Stripe Sandbox order access is unavailable.");
@@ -63,10 +65,12 @@ async function readAdminOrderPage(data: AdminOrderFilter, background: boolean) {
   const liveRefunds =
     !sandbox &&
     actor.role === "owner" &&
-    stripeCheckoutMode() === "live" &&
+    mode === "live" &&
     Boolean(await adminRefundAccount(actor.role).catch(() => null));
   const offset = (page - 1) * PAGE_SIZE;
   const stripeEnvironment = sandbox ? "stripe_test" : "stripe_live";
+  const canManageNotes = !sandbox && actor.permissions.manage_order_notes;
+  const canExport = actor.permissions.export_orders;
   const query = supabaseAdmin
     .from("order_fulfillment_overviews")
     .select(
@@ -110,16 +114,31 @@ async function readAdminOrderPage(data: AdminOrderFilter, background: boolean) {
         order.refund_status !== "pending",
     )
     .map((order) => belugaMasterIdForReference(order.id));
-  const visits = visitIds.length
-    ? await supabaseAdmin
-        .from("beluga_visits")
-        .select("master_id,order_id,creation_status,creation_attempted_at,creation_error_code")
-        .eq("environment", sandbox ? "test" : "live")
-        .in("master_id", visitIds)
-        .or(
-          "creation_status.in.(uncertain,failed),and(creation_status.eq.created,form_link.is.null)",
-        )
-    : null;
+  // Limit the relation per order so a long history cannot crowd out another order.
+  // Don't fetch note text, author details or notes for unauthorized viewers.
+  const [noteOrders, visits] = await Promise.all([
+    canManageNotes && orders.length
+      ? supabaseAdmin
+          .from("orders")
+          .select("id,admin_order_notes!inner(order_id)")
+          .in(
+            "id",
+            orders.map(({ id }) => id),
+          )
+          .limit(1, { referencedTable: "admin_order_notes" })
+      : null,
+    visitIds.length
+      ? supabaseAdmin
+          .from("beluga_visits")
+          .select("master_id,order_id,creation_status,creation_attempted_at,creation_error_code")
+          .eq("environment", sandbox ? "test" : "live")
+          .in("master_id", visitIds)
+          .or(
+            "creation_status.in.(uncertain,failed),and(creation_status.eq.created,form_link.is.null)",
+          )
+      : null,
+  ]);
+  const withNotes = new Set(noteOrders?.data?.map(({ id }) => id));
   const visitIssues = new Map(
     (visits?.data ?? [])
       .filter(
@@ -133,9 +152,13 @@ async function readAdminOrderPage(data: AdminOrderFilter, background: boolean) {
   return {
     orders: orders.map((order) => ({
       ...order,
+      hasNotes: noteOrders?.data ? withNotes.has(order.id) : null,
       visitIssue: visitIssues.get(order.id) ?? null,
     })),
     hasNextPage: (rows?.length ?? 0) > PAGE_SIZE,
+    canManageNotes,
+    canExport,
+    canExportTransactions: canExport && mode === (sandbox ? "test" : "live"),
     sandboxAvailable,
     liveRefunds,
     visitDiagnosticsUnavailable: Boolean(visits?.error),
