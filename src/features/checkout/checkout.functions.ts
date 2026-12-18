@@ -1,7 +1,7 @@
 import { createMiddleware, createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { checkoutMed, isCheckoutMed } from "@/features/catalog/checkout-med";
-import { brandedMonthlyPriceCents, stripePriceCents } from "@/features/catalog/branded-pricing";
+import { checkoutReview } from "./refund-policy";
 import type { VisitReconciliation } from "@/integrations/beluga/beluga-visits.server";
 import { checkoutOfferId } from "./checkout-offer";
 import type { StripeCheckoutProgress } from "./stripe-order-checkout.server";
@@ -97,7 +97,7 @@ export const startCheckout = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
   .validator(
     customerCheckout.extend({
-      quotedAmount: stripePriceCents.optional(),
+      review: checkoutReview,
       quotedOffer: z
         .string()
         .regex(/^[a-f0-9]{64}$/)
@@ -122,7 +122,7 @@ export const startCheckout = createServerFn({ method: "POST" })
       throw new Error("Use the same email for your assessment and account.");
     }
     try {
-      const { med, plan, email, offerId, quotedAmount, quotedOffer } = data;
+      const { med, plan, email, offerId, review, quotedOffer } = data;
       const offer = belugaCheckoutOffer(context.mode, med, plan, offerId);
       if (!offer) throw new Error("This plan is unavailable.");
       await belugaCheckoutIntake(context.mode, med, plan, email, offer);
@@ -130,17 +130,14 @@ export const startCheckout = createServerFn({ method: "POST" })
       if ((quotedOffer ?? null) !== (brandedOffer ? checkoutOfferKey(brandedOffer) : null)) {
         throw new CheckoutQuoteChanged();
       }
-      const branded = brandedOffer
-        ? { offer: brandedOffer, expectedAmount: brandedMonthlyPriceCents.parse(quotedAmount) }
-        : undefined;
       return {
         url: await startStripeOrderCheckout(await activeStripeCheckout(context.mode), {
           med,
           plan,
           email,
-          branded,
-          legacyOffer: branded ? undefined : providerOffer.parse(offer),
-          quotedAmount,
+          branded: brandedOffer ?? undefined,
+          legacyOffer: brandedOffer ? undefined : providerOffer.parse(offer),
+          review,
           userId: context.viewer?.id ?? null,
           resultPath: "/checkout/result",
         }),
@@ -177,6 +174,7 @@ export const readCheckout = createServerFn({ method: "POST" })
     const { loadCheckoutForViewer, loadStripeCheckoutProgress } =
       await import("./stripe-order-checkout.server");
     const { consultationOpen } = await import("./consultation-booking.server");
+    const { hasCurrentRefundPolicy } = await import("./refund-policy.server");
     const payment = await loadCheckoutForViewer(data.orderId, context.mode, context.viewer);
     let progress =
       payment.payment_status === "paid" || payment.payment_status === "refunded"
@@ -209,6 +207,10 @@ export const readCheckout = createServerFn({ method: "POST" })
             ? "abandoned"
             : paymentStatus,
       orderNumber: payment.order_number,
+      reviewAmountCents:
+        paymentStatus === "pending" && !hasCurrentRefundPolicy(payment)
+          ? payment.amount_cents
+          : null,
       refundStatus: progress?.refund_status ?? null,
       refundedAmountCents: progress?.refunded_amount_cents ?? 0,
       refundFailed: progress?.refund_failed ?? false,
@@ -239,7 +241,7 @@ export const openCheckoutBooking = createServerFn({ method: "POST" })
 
 export const resumeCheckout = createServerFn({ method: "POST" })
   .middleware([checkoutAccess])
-  .validator(orderInput)
+  .validator(orderInput.extend({ review: checkoutReview.optional() }))
   .handler(async ({ data, context }) => {
     const { activeStripeCheckout } = await import("./stripe-checkout-config.server");
     const { AssessmentRequired, OfferUnavailableInState } =
@@ -253,6 +255,7 @@ export const resumeCheckout = createServerFn({ method: "POST" })
           await activeStripeCheckout(context.mode),
           payment,
           context.viewer?.email,
+          data.review,
         ),
       };
     } catch (error) {

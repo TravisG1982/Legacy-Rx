@@ -29,6 +29,7 @@ export function checkoutRefreshInterval(
   if (pending(state)) return attempts < FAST_POLL_LIMIT ? 2000 : ORDER_REFRESH_INTERVAL_MS;
   // Submitted forms can still be followed by a cancellation or a refund.
   // Historical test receipts have no checkout mode or further order updates.
+  if (state.status === "authorized" && state.mode) return ORDER_REFRESH_INTERVAL_MS;
   if (state.status === "paid" && (state.mode || state.canContinueIntake || state.bookingStatus))
     return ORDER_REFRESH_INTERVAL_MS;
   return null;

@@ -12,10 +12,10 @@ let preMigrationOrder: string;
 const USER = "d0cb817b-997a-488c-9336-05fbf26511d5";
 const ACCOUNT = "acct_example";
 
-async function reserve(key: string, mode = "test", account = ACCOUNT) {
+async function reserve(key: string, mode = "test", account = ACCOUNT, amount = 19900) {
   const { rows } = await db.query<{ id: string }>(
-    "select reserve_stripe_order_checkout($1,'qa@example.test',$2,$3,$4,'sema','1','Example',19900,'https://example.test/status') id",
-    [USER, mode, account, key],
+    "select reserve_stripe_order_checkout($1,'qa@example.test',$2,$3,$4,'sema','1','Example',$5,'https://example.test/status') id",
+    [USER, mode, account, key, amount],
   );
   return rows[0]!.id;
 }
@@ -108,12 +108,101 @@ beforeAll(async () => {
     "20261217130000_beluga_intake_recovery.sql",
     "20261217131000_beluga_consultation_booking.sql",
     "20261217140000_allow_beluga_booking_receipts.sql",
+    "20261217150000_checkout_refund_policy.sql",
+    "20261217150500_refund_modes.sql",
+    "20261217151000_reconcile_order_cancellations.sql",
+    "20261217151500_intake_expiry.sql",
+    "20261217151800_checkout_authorizations.sql",
+    "20261217152000_referral_refunds.sql",
+    "20261217152500_admin_refund_actions.sql",
   ]) {
     await db.exec(readFileSync("supabase/migrations/" + file, "utf8"));
   }
 }, 30_000);
 afterAll(async () => {
   await db?.close();
+});
+
+const acceptPolicy = async (
+  order: string,
+  { mode = "test", account = ACCOUNT, amount = 19900, version = "v1", fee = 4900 } = {},
+) => {
+  const { rows } = await db.query<{ accepted: boolean }>(
+    "select accept_checkout_refund_policy($1,$2,$3,$4,$5,$6) accepted",
+    [order, mode, account, amount, version, fee],
+  );
+  return rows[0]!.accepted;
+};
+
+const policyReceipt = async (order: string) => {
+  const { rows } = await db.query(
+    `select refund_policy_version, refund_policy_accepted_at::text, consultation_fee_cents
+      from stripe_order_checkout where order_id = $1`,
+    [order],
+  );
+  return rows[0];
+};
+
+it("does not fabricate policy receipts for historical, paid or expired orders", async () => {
+  const empty = {
+    refund_policy_version: null,
+    refund_policy_accepted_at: null,
+    consultation_fee_cents: null,
+  };
+  expect(await policyReceipt(preMigrationOrder)).toEqual(empty);
+  for (const outcome of ["completed", "expired"]) {
+    const id = await reserve("policy-" + outcome);
+    await apply(id, { outcome });
+    expect(await acceptPolicy(id)).toBe(false);
+    expect(await policyReceipt(id)).toEqual(empty);
+  }
+});
+
+it("keeps the first policy receipt through duplicate clicks and payment webhooks", async () => {
+  const id = await reserve("policy-confirmed");
+  expect(await acceptPolicy(id)).toBe(true);
+  const first = await policyReceipt(id);
+  expect(first).toEqual({
+    refund_policy_version: "v1",
+    refund_policy_accepted_at: expect.any(String),
+    consultation_fee_cents: 4900,
+  });
+  expect(await acceptPolicy(id)).toBe(true);
+  expect(await acceptPolicy(id, { fee: 5000 })).toBe(false);
+  expect(await acceptPolicy(id, { version: "v2" })).toBe(false);
+  await apply(id);
+  expect(await policyReceipt(id)).toEqual(first);
+});
+
+it("refuses to attach a policy to another amount, account or environment", async () => {
+  const id = await reserve("policy-scope", "live");
+  expect(await acceptPolicy(id)).toBe(false);
+  expect(await acceptPolicy(id, { mode: "live", amount: 19899 })).toBe(false);
+  expect(await acceptPolicy(id, { mode: "live", account: "acct_other" })).toBe(false);
+  await expect(acceptPolicy(id, { mode: "live", fee: 20000 })).rejects.toThrow();
+  await expect(acceptPolicy(id, { mode: "live", version: " " })).rejects.toThrow();
+  await expect(
+    db.query(
+      "update stripe_order_checkout set refund_policy_accepted_at = now() where order_id = $1",
+      [id],
+    ),
+  ).rejects.toThrow();
+  expect(await policyReceipt(id)).toMatchObject({ refund_policy_accepted_at: null });
+  expect(await acceptPolicy(id, { mode: "live" })).toBe(true);
+});
+
+it("permits only the server to acknowledge terms and denies direct edits to the receipt", async () => {
+  const result = await db.query(
+    `select rolname, has_function_privilege(rolname,
+      'accept_checkout_refund_policy(uuid,text,text,integer,text,integer)', 'execute') as can_accept,
+      has_column_privilege(rolname, 'stripe_order_checkout', 'refund_policy_accepted_at', 'update') as can_edit
+     from pg_roles where rolname in ('anon', 'authenticated', 'service_role') order by rolname`,
+  );
+  expect(result.rows).toEqual([
+    { rolname: "anon", can_accept: false, can_edit: false },
+    { rolname: "authenticated", can_accept: false, can_edit: false },
+    { rolname: "service_role", can_accept: true, can_edit: false },
+  ]);
 });
 
 it("reserves one order per assessment and gives fresh assessments their own orders", async () => {
@@ -215,6 +304,22 @@ it("keeps visit creation diagnostics nullable, allowlisted and restricted to the
   }
 });
 
+async function reconcile(
+  order: string,
+  masterId: string,
+  visit = "canceled",
+  payment = "verified",
+  account = ACCOUNT,
+  intent = "pi_" + order,
+  amount = 19900,
+) {
+  const { rows } = await db.query<{ state: string }>(
+    "select reconcile_order_cancellation('test',$1,$2,$3,$4,$5,$6,$7) state",
+    [order, masterId, account, intent, amount, visit, payment],
+  );
+  return rows[0]!.state;
+}
+
 it("claims a paid staging visit once, validates the operator and account, and uses only recorded cancellation evidence for emails", async () => {
   const actor = "ec74de76-ec08-4b8f-ae0c-65d26d0abb9c";
   const order = await reserve("sandbox-cancel");
@@ -231,7 +336,7 @@ it("claims a paid staging visit once, validates the operator and account, and us
     [actor],
   );
   const claim = (id = order, account = ACCOUNT, canStart = true) =>
-    db.query<{ result: object }>("select claim_sandbox_beluga_cancellation($1,$2,$3,$4) result", [
+    db.query<{ result: object }>("select claim_beluga_cancellation('test',$1,$2,$3,$4) result", [
       actor,
       id,
       account,
@@ -240,8 +345,8 @@ it("claims a paid staging visit once, validates the operator and account, and us
 
   await expect(claim()).rejects.toThrow(/permission/i);
   await db.query("insert into admin_roles(user_id,role) values($1,'owner')", [actor]);
-  await expect(claim(live)).rejects.toThrow(/Sandbox/);
-  await expect(claim(order, "acct_foreign")).rejects.toThrow(/Sandbox/);
+  await expect(claim(live)).rejects.toThrow(/payment unavailable/i);
+  await expect(claim(order, "acct_foreign")).rejects.toThrow(/payment unavailable/i);
   expect(await claimEmail(live)).toBeUndefined();
   expect((await claim(order, ACCOUNT, false)).rows).toEqual([{ result: { state: "unavailable" } }]);
   expect((await claim()).rows).toEqual([{ result: { state: "claimed", masterId } }]);
@@ -250,7 +355,7 @@ it("claims a paid staging visit once, validates the operator and account, and us
     db.query("select claim_stripe_order_refund($1,$2,'test')", [order, ACCOUNT]),
   ).rejects.toThrow(/confirm the beluga cancellation/i);
   await expect(
-    db.query("select claim_admin_sandbox_refund($1,$2,$3,$4,5000,19900)", [
+    db.query("select claim_admin_refund('test',$1,$2,$3,$4,5000,19900)", [
       actor,
       order,
       ACCOUNT,
@@ -266,14 +371,19 @@ it("claims a paid staging visit once, validates the operator and account, and us
     order,
     masterId,
   ]);
+  expect((await claim(order, ACCOUNT, false)).rows).toEqual([{ result: { state: "uncertain" } }]);
+  expect(await claimEmail(order)).toBeUndefined();
+  expect(await reconcile(order, masterId, "unverified")).toBe("unverified");
+  expect(await reconcile(order, masterId)).toBe("refund");
   expect((await claim(order, ACCOUNT, false)).rows).toEqual([{ result: { state: "canceled" } }]);
-  await db.query("select claim_stripe_order_refund($1,$2,'test')", [order, ACCOUNT]);
   await db.query(
     "select save_stripe_order_refund($1,$2,'test',$3,19900,'usd','re_sandbox_canceled','succeeded')",
     [order, ACCOUNT, "pi_" + order],
   );
+  await receiveBeluga("test", { masterId, event: "CONSULT_CANCELED" });
+  expect(await reconcile(order, masterId)).toBe("refunded");
   const { rows: paymentDetails } = await db.query(
-    "select admin_sandbox_refund_payment($1,$2) as details",
+    "select admin_refund_payment('test',$1,$2) as details",
     [order, ACCOUNT],
   );
   expect(paymentDetails).toMatchObject([
@@ -410,8 +520,11 @@ it("isolates refund state from clinical progress and stops stale updates after a
     ]);
   await expect(claim("test")).rejects.toThrow();
   await expect(save("succeeded")).rejects.toThrow();
-  await claim("live");
-  await claim("live");
+  await expect(claim("live")).rejects.toThrow();
+  await activateForTest(ACCOUNT, async () => {
+    await claim("live");
+    await claim("live");
+  });
   await expect(save("succeeded", "re_once", 1)).rejects.toThrow();
   await save("succeeded");
   await save("pending");
@@ -573,7 +686,7 @@ it("reserves a Sandbox refund once, checks the balance, and accepts a matching p
   const firstId = "aae50c91-57ba-4c5c-9e53-2b2bdc421a42";
   const secondId = "3bf80d39-feb6-4ea6-b36c-8e44daf5a3f1";
   const claim = (id: string, amount: number, expected: number, target = order) =>
-    db.query("select claim_admin_sandbox_refund($1,$2,$3,$4,$5,$6)", [
+    db.query("select claim_admin_refund('test',$1,$2,$3,$4,$5,$6)", [
       USER,
       target,
       ACCOUNT,
@@ -582,7 +695,7 @@ it("reserves a Sandbox refund once, checks the balance, and accepts a matching p
       expected,
     ]);
   const receive = (id: string, amount: number, providerId: string, status = "succeeded") =>
-    db.query("select save_admin_sandbox_refund($1,$2,$3,$4,$5,'usd',$6,$7)", [
+    db.query("select save_admin_refund('test',$1,$2,$3,$4,$5,'usd',$6,$7)", [
       id,
       order,
       ACCOUNT,
@@ -649,7 +762,7 @@ it("closes a reviewed Sandbox reservation after 24 hours and accepts a late prov
   const request = "16cfb0a8-97fc-4e3d-861c-69a3447f9a84";
   const replacement = "53bb9787-a350-4e72-8dff-696f39371984";
   const claim = (id: string, amount: number) =>
-    db.query("select claim_admin_sandbox_refund($1,$2,$3,$4,$5,19900)", [
+    db.query("select claim_admin_refund('test',$1,$2,$3,$4,$5,19900)", [
       reviewer,
       order,
       ACCOUNT,
@@ -657,9 +770,9 @@ it("closes a reviewed Sandbox reservation after 24 hours and accepts a late prov
       amount,
     ]);
   const close = (actor = reviewer, account = ACCOUNT) =>
-    db.query("select close_admin_sandbox_refund($1,$2,$3,$4)", [actor, order, account, request]);
+    db.query("select close_admin_refund('test',$1,$2,$3,$4)", [actor, order, account, request]);
   const details = async () =>
-    (await db.query("select admin_sandbox_refund_payment($1,$2) as payment", [order, ACCOUNT]))
+    (await db.query("select admin_refund_payment('test',$1,$2) as payment", [order, ACCOUNT]))
       .rows[0];
 
   await claim(request, 500);
@@ -686,7 +799,7 @@ it("closes a reviewed Sandbox reservation after 24 hours and accepts a late prov
   await expect(claim(request, 500)).rejects.toThrow(/closed/i);
   await claim(replacement, 1000);
   await db.query(
-    "select save_admin_sandbox_refund($1,$2,$3,$4,500,'usd','re_late_sandbox','succeeded')",
+    "select save_admin_refund('test',$1,$2,$3,$4,500,'usd','re_late_sandbox','succeeded')",
     [request, order, ACCOUNT, "pi_" + order],
   );
   await expect(close()).rejects.toThrow(/eligible/i);
@@ -717,14 +830,14 @@ it("records a full Sandbox refund and reports only live activity on the Eastern 
   await apply(sandbox);
   await apply(live, { mode: "live" });
   const request = "2af4fa0f-dd65-471d-9a09-96e6967dadc6";
-  await db.query("select claim_admin_sandbox_refund($1,$2,$3,$4,19900,19900)", [
+  await db.query("select claim_admin_refund('test',$1,$2,$3,$4,19900,19900)", [
     USER,
     sandbox,
     ACCOUNT,
     request,
   ]);
   await db.query(
-    "select save_admin_sandbox_refund($1,$2,$3,$4,19900,'usd','re_manual_full','succeeded')",
+    "select save_admin_refund('test',$1,$2,$3,$4,19900,'usd','re_manual_full','succeeded')",
     [request, sandbox, ACCOUNT, "pi_" + sandbox],
   );
   await db.query(
@@ -779,7 +892,9 @@ it("excludes pending refunds from the unconfirmed intake count without dropping 
   expect((await summary()).rows).toMatchObject([
     { summary: { orders: 1, stripePaid: 1, intakeUnconfirmed: 1 } },
   ]);
-  await db.query("select claim_stripe_order_refund($1,$2,'live')", [order, ACCOUNT]);
+  await activateForTest(ACCOUNT, async () => {
+    await db.query("select claim_stripe_order_refund($1,$2,'live')", [order, ACCOUNT]);
+  });
   expect((await summary()).rows).toMatchObject([
     { summary: { orders: 1, stripePaid: 1, intakeUnconfirmed: 0 } },
   ]);
@@ -1053,7 +1168,9 @@ it("ignores Sandbox, unpaid and closed orders and stops queued work after live i
     [refunded],
   );
   const refundRequested = await paidOrderForReminder("reminder-refund-requested", 30);
-  await db.query("select claim_stripe_order_refund($1, $2, 'live')", [refundRequested, ACCOUNT]);
+  await activateForTest(ACCOUNT, async () => {
+    await db.query("select claim_stripe_order_refund($1, $2, 'live')", [refundRequested, ACCOUNT]);
+  });
   const canceled = await paidOrderForReminder("reminder-canceled", 30);
   const submitted = await paidOrderForReminder("reminder-submitted", 30);
   const stillDue = await paidOrderForReminder("reminder-still-due", 30);
@@ -1315,7 +1432,9 @@ it("counts paid prescribed orders awaiting pharmacy and removes them at fulfillm
   await apply(expired, { mode: "live", outcome: "expired" });
   await prepare("waiting_no_rx", [{ event: "FORM_SUBMITTED" }]);
   const refunding = await prepare("waiting_refund", [written]);
-  await db.query("select claim_stripe_order_refund($1,$2,'live')", [refunding, ACCOUNT]);
+  await activateForTest(ACCOUNT, async () => {
+    await db.query("select claim_stripe_order_refund($1,$2,'live')", [refunding, ACCOUNT]);
+  });
   await db.query(
     `insert into orders (order_number,email,medication,plan_id,product_id,product_name,
        subtotal,total,status,created_at)
@@ -1581,4 +1700,1321 @@ it("takes a snapshot only for new legacy checkouts and leaves pre-migration orde
       { order_id: newOrder, checkout_offer: offer },
     ]),
   );
+});
+
+async function cancellationVisit(key: string, mode = "test", account = ACCOUNT) {
+  const order = await reserve("cancel-" + key, mode, account);
+  await apply(order, { mode, account });
+  const masterId = "legacyrx_" + order;
+  await db.query(
+    "insert into beluga_visits(master_id,environment,order_id,creation_status,beluga_created_at) values($1,$2,$3,'created',now())",
+    [masterId, mode, order],
+  );
+  const notify = (event = "CONSULT_CANCELED") =>
+    receiveBeluga(mode, {
+      masterId,
+      event,
+      ...(event === "CONSULT_CONCLUDED" && { visitOutcome: "referred" }),
+      ...((event.startsWith("PHARMACY_") || event.startsWith("PACKAGE_")) && {
+        orderId: "pharmacy-one",
+      }),
+    });
+  const status = async () =>
+    (
+      await db.query(
+        `select c.outcome, c.review_reason, c.next_check_at is not null scheduled, q.refund_requested_at::text requested
+     from beluga_order_cancellations c join stripe_order_checkout q using(order_id) where order_id=$1`,
+        [order],
+      )
+    ).rows;
+  return { order, masterId, notify, status };
+}
+
+it("blocks the pre-deploy cancellation button while preserving manual Sandbox refund access", async () => {
+  const actor = crypto.randomUUID();
+  const { order, status } = await cancellationVisit("pre-deploy");
+  const legacyClaim = () =>
+    db.query("select claim_sandbox_beluga_cancellation($1,$2,$3,true) result", [
+      actor,
+      order,
+      ACCOUNT,
+    ]);
+  await expect(legacyClaim()).rejects.toThrow(/permission/i);
+  await db.query(
+    "insert into auth.users(id,email,email_confirmed_at) values($1,'legacy@example.test',now())",
+    [actor],
+  );
+  await db.query("insert into admin_roles(user_id,role) values($1,'owner')", [actor]);
+  const { rows } = await db.query(
+    `select admin_sandbox_refund_payment($1,$2) as older,
+            admin_refund_payment('test',$1,$2) as current`,
+    [order, ACCOUNT],
+  );
+  expect(rows[0]).toMatchObject({
+    older: {
+      cancellation: "unavailable",
+      canResumeCancellationRefund: false,
+      availableCents: 19900,
+    },
+    current: { cancellation: "ready", availableCents: 19900 },
+  });
+  expect((await legacyClaim()).rows).toEqual([{ result: { state: "unavailable" } }]);
+  expect(await status()).toEqual([]);
+});
+
+it.each(["api", "webhook"])(
+  "queues late %s evidence for an in-flight legacy cancellation without backfilling historical claims",
+  async (source) => {
+    const account = "acct_upgrade" + source;
+    const late = await cancellationVisit("late-legacy-" + source, "test", account);
+    const historical = await cancellationVisit("untouched-legacy-" + source, "test", account);
+    for (const { order, masterId } of [late, historical]) {
+      await db.query(
+        "insert into beluga_order_cancellations(order_id,master_id,next_check_at) values($1,$2,null)",
+        [order, masterId],
+      );
+    }
+    const save = () =>
+      db.query("select save_sandbox_beluga_cancellation(null,$1,$2,'canceled')", [
+        late.order,
+        late.masterId,
+      ]);
+    if (source === "webhook") await late.notify();
+    else await save();
+    expect(await late.status()).toMatchObject([
+      { outcome: "uncertain", scheduled: true, requested: null },
+    ]);
+    expect(await historical.status()).toMatchObject([{ scheduled: false, requested: null }]);
+    const due = () => db.query("select * from due_order_cancellations('test',$1)", [account]);
+    expect((await due()).rows).toEqual([{ order_id: late.order }]);
+    if (source === "webhook") await save();
+    else await late.notify();
+    expect((await due()).rows).toEqual([]);
+    expect(await reconcile(late.order, late.masterId, "canceled", "verified", account)).toBe(
+      "refund",
+    );
+  },
+);
+
+it("queues a webhook-only cancellation once and isolates the account, order, intent and amount", async () => {
+  const account = "acct_isolated";
+  const { order, masterId, notify, status } = await cancellationVisit("receipt", "test", account);
+  await receiveBeluga("live", { event: "CONSULT_CANCELED", masterId });
+  await notify("FORM_SUBMITTED");
+  expect(await status()).toEqual([]);
+  await notify();
+  await notify();
+  const due = async (id: string) =>
+    (await db.query("select * from due_order_cancellations('test',$1)", [id])).rows;
+  expect(await due("acct_wrong")).toEqual([]);
+  expect(await due(account)).toEqual([{ order_id: order }]);
+  expect(await due(account)).toEqual([]);
+  const check = (opts: { id?: string; intent?: string; amount?: number } = {}) =>
+    reconcile(
+      order,
+      opts.id ?? masterId,
+      "canceled",
+      "verified",
+      account,
+      opts.intent,
+      opts.amount,
+    );
+  expect(await reconcile(order, masterId)).toBe("unavailable");
+  expect(await check({ id: "other_visit" })).toBe("unavailable");
+  expect(await check({ intent: "pi_other" })).toBe("unavailable");
+  expect(await check({ amount: 15000 })).toBe("unavailable");
+  expect(await status()).toEqual([
+    { outcome: "uncertain", review_reason: null, scheduled: true, requested: null },
+  ]);
+  expect(await check()).toBe("refund");
+  const confirmed = await status();
+  expect(confirmed).toMatchObject([{ outcome: "canceled", requested: expect.any(String) }]);
+  await notify();
+  expect(await check()).toBe("processing");
+  expect(await status()).toEqual(confirmed);
+  await db.query(
+    "update beluga_order_cancellations set refund_lease_until=now() where order_id=$1",
+    [order],
+  );
+  expect(await check()).toBe("refund");
+  expect(await status()).toEqual(confirmed);
+  const live = await cancellationVisit("real-mode", "live", account);
+  await live.notify();
+  expect(await live.status()).toEqual([]);
+  expect(await reconcile(live.order, live.masterId, "canceled", "verified", account)).toBe(
+    "unavailable",
+  );
+});
+
+it("holds a timed-out request until cancellation evidence arrives and never restarts on replay", async () => {
+  const account = "acct_retry";
+  const { order, masterId, notify, status } = await cancellationVisit("timeout", "test", account);
+  await db.query(
+    "insert into beluga_order_cancellations(order_id, master_id, api_outcome,checks,next_check_at) values ($1,$2,'uncertain',5,now())",
+    [order, masterId],
+  );
+  await db.query("select * from due_order_cancellations('test',$1)", [account]);
+  expect(await reconcile(order, masterId, "canceled", "verified", account)).toBe("unverified");
+  expect(await status()).toMatchObject([{ scheduled: false, requested: null }]);
+  await notify();
+  expect(await status()).toMatchObject([{ scheduled: true, requested: null }]);
+  await db.query(
+    "update beluga_order_cancellations set checks=6, next_check_at=null where order_id=$1",
+    [order],
+  );
+  await notify();
+  expect(await status()).toMatchObject([{ scheduled: false, requested: null }]);
+  expect(await reconcile(order, masterId, "canceled", "unverified", account)).toBe("unverified");
+  expect(await reconcile(order, masterId, "canceled", "verified", account)).toBe("refund");
+});
+
+it.each([
+  ["RX_WRITTEN", "pharmacy"],
+  ["PHARMACY_ORDER_IN_FULFILLMENT", "pharmacy"],
+  ["PACKAGE_DELIVERED", "pharmacy"],
+  ["CONSULT_CONCLUDED", "conflict"],
+])(
+  "blocks automated refunds after %s even if cancellation arrives first",
+  async (event, reason) => {
+    const { order, masterId, notify, status } = await cancellationVisit(event!);
+    await notify();
+    await notify(event);
+    expect(await reconcile(order, masterId)).toBe(reason);
+    expect(await status()).toMatchObject([
+      { scheduled: false, requested: null, review_reason: reason },
+    ]);
+    const { rows } = await db.query("select admin_refund_payment('test',$1,$2) details", [
+      order,
+      ACCOUNT,
+    ]);
+    expect(rows).toMatchObject([
+      {
+        details: {
+          reviewReason: reason,
+          availableCents: 19900,
+          canResumeCancellationRefund: false,
+        },
+      },
+    ]);
+  },
+);
+
+it.each([
+  ["pharmacy", "unverified", "pharmacy"],
+  ["resolved", "unverified", "conflict"],
+  ["canceled", "review", "payment"],
+])("does not clear a %s / %s review on a later incomplete read", async (visit, payment, reason) => {
+  const { order, masterId, notify, status } = await cancellationVisit("hold-" + visit);
+  await notify();
+  expect(await reconcile(order, masterId, visit, payment)).toBe(reason);
+  expect(await reconcile(order, masterId)).toBe(reason);
+  expect(await status()).toMatchObject([{ requested: null, scheduled: false }]);
+});
+
+it.each(["pending", "succeeded"])(
+  "preserves a %s partial refund and requires a payment review",
+  async (state) => {
+    const { order, masterId, notify, status } = await cancellationVisit("partial-" + state);
+    await db.query(
+      "insert into stripe_order_refunds(stripe_refund_id,order_id,amount_cents,status) values ($1,$2,4900,$3)",
+      ["re_" + order, order, state],
+    );
+    await notify();
+    expect(await reconcile(order, masterId)).toBe("payment");
+    expect(await status()).toMatchObject([{ requested: null }]);
+    const { rows } = await db.query("select admin_refund_payment('test',$1,$2) details", [
+      order,
+      ACCOUNT,
+    ]);
+    expect(rows).toMatchObject([{ details: { reviewReason: "payment", availableCents: 15000 } }]);
+  },
+);
+
+it("shows support review before staff can send a cancellation for a pharmacy order", async () => {
+  const { order, notify, status } = await cancellationVisit("pharmacy-first");
+  await notify("PHARMACY_ORDER_SHIPPED");
+  const { rows } = await db.query("select admin_refund_payment('test',$1,$2) details", [
+    order,
+    ACCOUNT,
+  ]);
+  expect(rows).toMatchObject([
+    { details: { cancellation: "unavailable", reviewReason: "pharmacy" } },
+  ]);
+  expect(await status()).toEqual([]);
+});
+
+it("never converts a resolved API response into a refund, even with a conflicting receipt", async () => {
+  const { order, masterId, notify, status } = await cancellationVisit("resolved-first");
+  await db.query(
+    "insert into beluga_order_cancellations(order_id,master_id,outcome,api_outcome) values($1,$2,'resolved','resolved')",
+    [order, masterId],
+  );
+  await notify();
+  expect(await reconcile(order, masterId)).toBe("resolved");
+  expect(await status()).toMatchObject([{ requested: null }]);
+});
+
+it("requires a completed payment receipt and a matching order status after alreadyProcessed", async () => {
+  const { order, masterId, status } = await cancellationVisit("processed");
+  await db.query(
+    "insert into beluga_order_cancellations(order_id,master_id,api_outcome) values($1,$2,'already_canceled')",
+    [order, masterId],
+  );
+  await db.query("update orders set status='abandoned' where id=$1", [order]);
+  expect(await reconcile(order, masterId)).toBe("unavailable");
+  await db.query("update orders set status='paid' where id=$1", [order]);
+  await db.query(
+    "update stripe_order_checkout_events set event_type='checkout.session.expired' where order_id=$1",
+    [order],
+  );
+  expect(await reconcile(order, masterId)).toBe("unverified");
+  expect(await status()).toMatchObject([{ requested: null }]);
+  await db.query(
+    "update stripe_order_checkout_events set event_type='checkout.session.completed' where order_id=$1",
+    [order],
+  );
+  expect(await reconcile(order, masterId)).toBe("refund");
+});
+
+it("keeps the queue and refund decision private to the server", async () => {
+  for (const signature of [
+    "due_order_cancellations(text,text)",
+    "due_checkout_refunds(text,text)",
+    "claim_intake_expiry(text,uuid,text,text,text,integer,text,text)",
+    "claim_referral_refund(text,uuid,text,text,text,integer,text,integer,text,text,jsonb)",
+    "save_referral_refund(text,uuid,text,text,integer,text,text,text,uuid)",
+    "admin_refund_payment(text,uuid,text)",
+    "reconcile_order_cancellation(text,uuid,text,text,text,integer,text,text)",
+  ]) {
+    const { rows } = await db.query(
+      "select has_function_privilege('anon',$1,'EXECUTE') guest,has_function_privilege('authenticated',$1,'EXECUTE') patient,has_function_privilege('service_role',$1,'EXECUTE') backend",
+      [signature],
+    );
+    expect(rows).toEqual([{ guest: false, patient: false, backend: true }]);
+  }
+});
+
+async function referralCase(
+  key: string,
+  { policy = true, version = "v1", fee = 4900, mode = "test", total = 19900 } = {},
+) {
+  const account = "acct_referral" + key.replace(/[^A-Za-z0-9]/g, "");
+  const order = await reserve("referral-" + key, mode, account, total);
+  if (policy)
+    expect(await acceptPolicy(order, { account, mode, version, fee, amount: total })).toBe(true);
+  await apply(order, { mode, account, amount: total });
+  const masterId = "legacyrx_" + order,
+    intent = "pi_" + order;
+  await db.query(
+    "insert into beluga_visits(master_id,environment,order_id,creation_status,beluga_created_at) values($1,$2,$3,'created',now())",
+    [masterId, mode, order],
+  );
+  const notify = (event = "CONSULT_CONCLUDED", outcome = "referred") =>
+    receiveBeluga(mode, {
+      masterId,
+      event,
+      ...(event === "CONSULT_CONCLUDED" && { visitOutcome: outcome }),
+      ...(event.startsWith("PHARMACY_") && { orderId: "order-1" }),
+    });
+  const claim = async (
+    visit = "resolved",
+    payment = "verified",
+    id = masterId,
+    pi = intent,
+    acct = account,
+    amount = total,
+    previous: Record<string, number> = {},
+  ) =>
+    (
+      await db.query<{
+        details: { state: string; operationId: string; createdAt: string; amountCents: number };
+      }>("select claim_referral_refund($1,$2,$3,$4,$5,$6,'v1',4900,$7,$8,$9) details", [
+        mode,
+        order,
+        id,
+        acct,
+        pi,
+        amount,
+        visit,
+        payment,
+        previous,
+      ])
+    ).rows[0]!.details;
+  const save = (operation: string, status: string, amount = 15000, refund = "re_" + order) =>
+    db.query("select save_referral_refund($1,$2,$3,$4,$5,'usd',$6,$7,$8)", [
+      mode,
+      order,
+      account,
+      intent,
+      amount,
+      refund,
+      status,
+      operation,
+    ]);
+  const details = async () =>
+    (
+      await db.query<{ details: object }>("select admin_refund_payment($1,$2,$3) details", [
+        mode,
+        order,
+        account,
+      ])
+    ).rows[0]!.details;
+  const due = async () =>
+    (await db.query("select * from due_checkout_refunds($1,$2)", [mode, account])).rows;
+  const operator = async () => {
+    const referralActor = crypto.randomUUID();
+    await db.query(
+      "insert into auth.users(id,email,email_confirmed_at) values($1,'operator@example.test',now())",
+      [referralActor],
+    );
+    await db.query("insert into admin_roles(user_id,role) values($1,'owner')", [referralActor]);
+    return referralActor;
+  };
+  const startCancellation = async () => {
+    const actor = await operator();
+    const result = await db.query("select claim_beluga_cancellation($1,$2,$3,$4,true) result", [
+      mode,
+      actor,
+      order,
+      account,
+    ]);
+    expect(result.rows).toEqual([{ result: { state: "claimed", masterId } }]);
+    return (outcome: string) =>
+      db.query("select save_beluga_cancellation($1,$2,$3,$4,$5,$6)", [
+        mode,
+        account,
+        actor,
+        order,
+        masterId,
+        outcome,
+      ]);
+  };
+  const manual = async (amount = 4900, requestId = crypto.randomUUID(), available = total) => {
+    return db.query("select claim_admin_refund($1,$2,$3,$4,$5,$6,$7)", [
+      mode,
+      await operator(),
+      order,
+      account,
+      requestId,
+      amount,
+      available,
+    ]);
+  };
+  return {
+    order,
+    masterId,
+    intent,
+    account,
+    notify,
+    claim,
+    save,
+    details,
+    due,
+    manual,
+    startCancellation,
+    claimBalance: (refunds: Record<string, number>) =>
+      claim("resolved", "verified", masterId, intent, account, total, refunds),
+  };
+}
+
+it("keeps a previously processed resolution queued until readback and never treats it as a cancellation", async () => {
+  const c = await referralCase("already-resolved");
+  await c.startCancellation();
+  await db.query("select save_beluga_cancellation('test',$1,null,$2,$3,'resolved',true)", [
+    c.account,
+    c.order,
+    c.masterId,
+  ]);
+  expect(
+    (
+      await db.query(
+        "select api_outcome,api_already_processed,outcome,next_check_at is not null queued from beluga_order_cancellations where order_id=$1",
+        [c.order],
+      )
+    ).rows,
+  ).toEqual([
+    { api_outcome: "resolved", api_already_processed: true, outcome: "uncertain", queued: true },
+  ]);
+  expect(await reconcile(c.order, c.masterId, "unverified", "unverified", c.account)).toBe(
+    "unverified",
+  );
+  expect(await reconcile(c.order, c.masterId, "resolved", "verified", c.account)).toBe("resolved");
+  expect(await reconcile(c.order, c.masterId, "canceled", "verified", c.account)).toBe("resolved");
+});
+
+it("waits for an in-flight cancellation and honors a referral if the visit was already resolved", async () => {
+  const c = await referralCase("resolved-during-cancel");
+  const finishCancellation = await c.startCancellation();
+  await c.notify();
+  expect(await c.claim()).toEqual({ state: "unverified" });
+  await finishCancellation("resolved");
+  expect(await c.claim()).toEqual({ state: "unverified" });
+  expect(await reconcile(c.order, c.masterId, "resolved", "verified", c.account)).toBe("resolved");
+  expect(await c.claim()).toMatchObject({ state: "refund", amountCents: 15000 });
+  expect(await c.claim()).toEqual({ state: "processing" });
+});
+
+it.each(["canceled", "already_canceled", "uncertain"])(
+  "does not issue a referral refund after a %s cancellation response",
+  async (outcome) => {
+    const c = await referralCase("cancel-" + outcome);
+    const finishCancellation = await c.startCancellation();
+    await finishCancellation(outcome);
+    await c.notify();
+    expect(await c.claim()).toEqual({ state: "conflict" });
+  },
+);
+
+it("queues only matching new Sandbox referrals and reserves the disclosed fee exactly once", async () => {
+  const live = await referralCase("live", { mode: "live" });
+  await live.notify();
+  expect(await live.due()).toEqual([]);
+  expect(await live.claim()).toEqual({ state: "unavailable" });
+  const c = await referralCase("standard");
+  await c.notify("FORM_SUBMITTED");
+  expect(await c.due()).toEqual([]);
+  await c.notify();
+  await c.notify();
+  expect(await c.due()).toEqual([{ order_id: c.order, kind: "referral" }]);
+  expect(await c.due()).toEqual([]);
+  expect(await c.details()).toMatchObject({ referralStatus: "queued" });
+  const claim = await c.claim();
+  expect(claim).toMatchObject({
+    state: "refund",
+    amountCents: 15000,
+    operationId: expect.any(String),
+  });
+  expect(await c.details()).toMatchObject({ referralStatus: "processing", availableCents: 0 });
+  await expect(c.manual()).rejects.toThrow(/balance changed/i);
+  await expect(
+    db.query("select claim_stripe_order_refund($1,$2,'test')", [c.order, c.account]),
+  ).rejects.toThrow(/automatic refund pending/i);
+  await c.notify();
+  expect(await c.claim()).toEqual({ state: "processing" });
+  await db.query("update checkout_referral_refunds set lease_until=now() where order_id=$1", [
+    c.order,
+  ]);
+  expect(await c.claim()).toEqual(claim);
+  await expect(c.save(claim.operationId, "succeeded", 19900)).rejects.toThrow(/does not match/i);
+  await expect(c.save(USER, "succeeded")).rejects.toThrow(/does not match/i);
+  await c.save(claim.operationId, "pending");
+  expect(await c.details()).toMatchObject({ referralStatus: "pending", availableCents: 4900 });
+  await c.save(claim.operationId, "succeeded");
+  await c.save(claim.operationId, "pending");
+  await c.save(claim.operationId, "succeeded");
+  await expect(c.save(claim.operationId, "succeeded", 15000, "re_wrong")).rejects.toThrow(
+    /does not match/i,
+  );
+  expect(await c.claim()).toEqual({ state: "recorded" });
+  expect(await c.due()).toEqual([]);
+  expect(await c.details()).toMatchObject({ referralStatus: "succeeded", availableCents: 4900 });
+  const { rows } = await db.query(
+    "select payment_status,refunded_amount_cents from order_overviews where id=$1",
+    [c.order],
+  );
+  expect(rows).toEqual([{ payment_status: "paid", refunded_amount_cents: 15000 }]);
+  expect(
+    (
+      await db.query(
+        "select kind from checkout_email_deliveries where order_id=$1 and kind='refund'",
+        [c.order],
+      )
+    ).rows,
+  ).toEqual([{ kind: "refund" }]);
+});
+
+it.each([{ policy: false }, { fee: 0 }, { fee: 4800 }, { version: "other" }, { fee: 19900 }])(
+  "routes absent or inconsistent acknowledgement to review (%j)",
+  async (options) => {
+    const c = await referralCase("policy-" + (options.fee ?? options.version ?? "old"), options);
+    await c.notify();
+    expect(await c.claim()).toEqual({ state: "policy" });
+    expect(await c.details()).toMatchObject({ referralStatus: "policy", availableCents: 19900 });
+    expect(await c.due()).toEqual([]);
+  },
+);
+
+it.each([
+  ["CONSULT_CANCELED", "conflict"],
+  ["CONSULT_CONCLUDED", "conflict"],
+  ["RX_WRITTEN", "pharmacy"],
+  ["PHARMACY_ORDER_SHIPPED", "pharmacy"],
+] as const)(
+  "never issues a referral refund with conflicting %s receipts in either order",
+  async (event, state) => {
+    for (const first of [false, true]) {
+      const c = await referralCase(event + first);
+      if (first) await c.notify();
+      await c.notify(event, "prescribed");
+      if (!first) await c.notify();
+      expect(await c.claim()).toEqual({ state });
+      expect(await c.claim()).toEqual({ state });
+      expect(await c.details()).toMatchObject({ referralStatus: state });
+      if (event === "CONSULT_CANCELED")
+        expect(await reconcile(c.order, c.masterId, "canceled", "verified", c.account)).toBe(
+          "conflict",
+        );
+    }
+  },
+);
+
+it("reconciles the visit and payment, then stops if an admin has reserved the balance", async () => {
+  const c = await referralCase("manual");
+  await c.notify();
+  expect(await c.claim("resolved", "verified", "other")).toEqual({ state: "unavailable" });
+  expect(await c.claim("resolved", "verified", c.masterId, "pi_other")).toEqual({
+    state: "unavailable",
+  });
+  expect(await c.claim("resolved", "verified", c.masterId, c.intent, "acct_other")).toEqual({
+    state: "unavailable",
+  });
+  expect(await c.claim("resolved", "verified", c.masterId, c.intent, c.account, 40000)).toEqual({
+    state: "unavailable",
+  });
+  expect(await c.claim("unverified")).toEqual({ state: "unverified" });
+  expect(await c.claim("resolved", "unverified")).toEqual({ state: "unverified" });
+  await c.manual();
+  expect(await c.claim()).toEqual({ state: "payment" });
+});
+
+it("deducts the disclosed $49 and a verified $20 manual refund from $349 only once", async () => {
+  const c = await referralCase("manual-refunded", { total: 34900 });
+  const id = crypto.randomUUID();
+  await c.manual(2000, id);
+  await db.query(
+    "select save_admin_refund('test',$1,$2,$3,$4,2000,'usd','re_manual20','succeeded')",
+    [id, c.order, c.account, c.intent],
+  );
+  await c.notify();
+  const balance = await c.claimBalance({ re_manual20: 2000 });
+  expect(balance).toMatchObject({ state: "refund", amountCents: 28000 });
+  expect(await c.claimBalance({ re_manual20: 2000 })).toEqual({ state: "processing" });
+  await c.save(balance.operationId, "succeeded", 28000);
+  expect(await c.claim()).toEqual({ state: "recorded" });
+  expect(await c.details()).toMatchObject({ availableCents: 4900, referralStatus: "succeeded" });
+});
+it.each(["matched", "covered", "over", "wrong-id", "wrong-amount", "pending", "failed"])(
+  "checks each earlier refund under the order lock (%s)",
+  async (scenario) => {
+    const c = await referralCase("multi-" + scenario);
+    const first = "re_first_" + c.order,
+      second = "re_second_" + c.order;
+    const amount = scenario === "covered" ? 13000 : scenario === "over" ? 13001 : 2000;
+    const status = ["pending", "failed"].includes(scenario) ? scenario : "succeeded";
+    await db.query(
+      "insert into stripe_order_refunds(stripe_refund_id,order_id,amount_cents,status) values($1,$2,2000,'succeeded'),($3,$2,$4,$5)",
+      [first, c.order, second, amount, status],
+    );
+    await c.notify();
+    const result = await c.claimBalance({
+      [first]: 2000,
+      [scenario === "wrong-id" ? "re_foreign" : second]:
+        scenario === "wrong-amount" ? 2001 : amount,
+    });
+    if (scenario === "matched")
+      expect(result).toMatchObject({ state: "refund", amountCents: 11000 });
+    else if (scenario === "covered") {
+      expect(result).toEqual({ state: "recorded" });
+      expect(await c.details()).toMatchObject({ referralStatus: "succeeded" });
+    } else expect(result).toEqual({ state: "payment" });
+  },
+);
+
+it.each(["succeeded", "pending", "failed"])(
+  "does not double-refund a prior %s operation",
+  async (status) => {
+    const c = await referralCase("prior-" + status);
+    await db.query(
+      "insert into stripe_order_refunds(stripe_refund_id,order_id,amount_cents,status) values($1,$2,5000,$3)",
+      ["re_prior" + status, c.order, status],
+    );
+    await c.notify();
+    expect(await c.claim()).toEqual({ state: "payment" });
+    expect(await c.details()).toMatchObject({ referralStatus: "payment" });
+  },
+);
+
+it("retains an expired claim for review without retrying the write, but accepts a late Stripe result", async () => {
+  const c = await referralCase("late");
+  await c.notify();
+  const claim = await c.claim();
+  await db.query(
+    "update checkout_referral_refunds set claimed_at=now()-interval '24 hours', lease_until=now() where order_id=$1",
+    [c.order],
+  );
+  expect(await c.claim()).toEqual({ state: "payment" });
+  expect(await c.details()).toMatchObject({ availableCents: 0 });
+  await c.save(claim.operationId, "failed");
+  expect(await c.details()).toMatchObject({ referralStatus: "failed", availableCents: 19900 });
+  expect(await c.claim()).toEqual({ state: "recorded" });
+});
+
+it("does not queue a referral for an unlinked test visit or one with no referral receipt", async () => {
+  const masterId = "synthetic_unlinked_referral";
+  await db.query(
+    "insert into beluga_visits(master_id,environment,test_reference) values ($1,'test','synthetic_unlinked')",
+    [masterId],
+  );
+  await receiveBeluga("test", { masterId, event: "CONSULT_CONCLUDED", visitOutcome: "referred" });
+  expect(
+    (
+      await db.query("select order_id from checkout_referral_refunds where master_id=$1", [
+        masterId,
+      ])
+    ).rows,
+  ).toEqual([]);
+  const prescribed = await referralCase("prescribed-only");
+  await prescribed.notify("CONSULT_CONCLUDED", "prescribed");
+  expect(await prescribed.due()).toEqual([]);
+  expect(await prescribed.claim()).toEqual({ state: "unavailable" });
+});
+
+async function expiryCase(key: string, creation = "created", mode = "test") {
+  const account = "acct_expiry" + key.replace(/[^A-Za-z0-9]/g, "");
+  const order = await reserve("expiry-" + key, mode, account);
+  await apply(order, { mode, account });
+  const masterId = "legacyrx_" + order;
+  const attach = () =>
+    db.query(
+      "insert into beluga_visits(master_id,environment,order_id,creation_status,beluga_created_at) values($1,$2,$3,$4,case when $4='created' then now() end)",
+      [masterId, mode, order, creation],
+    );
+  if (creation !== "none") await attach();
+  const age = async (hours = 336) => {
+    await db.query(
+      "update stripe_order_checkout_events set received_at=now()-make_interval(hours=>$2) where order_id=$1",
+      [order, hours],
+    );
+    await db.query("update checkout_intake_expiries set next_check_at=now() where order_id=$1", [
+      order,
+    ]);
+  };
+  const due = async () =>
+    (await db.query("select * from due_checkout_refunds($1,$2)", [mode, account])).rows;
+  const claim = async (
+    visit = "incomplete",
+    payment = "verified",
+    id = masterId,
+    pi = "pi_" + order,
+    amount = 19900,
+    acct = account,
+  ) =>
+    (
+      await db.query<{ state: string }>(
+        "select claim_intake_expiry($1,$2,$3,$4,$5,$6,$7,$8) state",
+        [mode, order, id, acct, pi, amount, visit, payment],
+      )
+    ).rows[0]!.state;
+  const cancellation = async () =>
+    (
+      await db.query(
+        "select master_id, intake_expired, outcome from beluga_order_cancellations where order_id=$1",
+        [order],
+      )
+    ).rows;
+  const notify = (event: string) =>
+    receiveBeluga(mode, {
+      masterId,
+      event,
+      ...(event === "CONSULT_CONCLUDED" && { visitOutcome: "prescribed" }),
+      ...(event.startsWith("PHARMACY_") && { orderId: "pharm" }),
+    });
+  const details = async () =>
+    (
+      await db.query<{ details: object }>("select admin_refund_payment($1,$2,$3) details", [
+        mode,
+        order,
+        account,
+      ])
+    ).rows[0]!.details;
+  return { order, masterId, account, age, due, claim, cancellation, notify, details };
+}
+
+it("anchors expiry to the first verified payment and the last reminder window, never to an order or repeated webhook", async () => {
+  const c = await expiryCase("time");
+  await apply(c.order, { account: c.account, event: "later-paid-receipt" });
+  const { rows } = await db.query(
+    `select x.next_check_at=min(e.received_at)+interval '336 hours' exact, x.checks
+    from checkout_intake_expiries x join stripe_order_checkout_events e using(order_id)
+    where order_id=$1 group by x.order_id`,
+    [c.order],
+  );
+  expect(rows).toEqual([{ exact: true, checks: 0 }]);
+  expect(await c.due()).toEqual([]);
+  expect(await c.claim()).toBe("unavailable");
+  // Even an early lease cannot authorize cancellation.
+  await c.age(335);
+  await c.due();
+  expect(await c.claim()).toBe("unavailable");
+  expect(await c.cancellation()).toEqual([]);
+  await c.age();
+  expect(await c.due()).toEqual([{ order_id: c.order, kind: "expiry" }]);
+  expect(await c.due()).toEqual([]);
+  expect(await c.claim("incomplete", "verified", "wrong")).toBe("unavailable");
+  expect(await c.claim("incomplete", "verified", c.masterId, "pi_wrong")).toBe("unavailable");
+  expect(await c.claim("incomplete", "verified", c.masterId, undefined, 30000)).toBe("unavailable");
+  expect(await c.claim("incomplete", "verified", c.masterId, undefined, 19900, "acct_other")).toBe(
+    "unavailable",
+  );
+  expect(await c.claim()).toBe("cancel");
+  expect(await c.claim()).toBe("unavailable");
+  expect(await c.details()).toMatchObject({ intakeExpiry: true, availableCents: 0 });
+  expect(await c.cancellation()).toEqual([
+    { master_id: c.masterId, intake_expired: true, outcome: "uncertain" },
+  ]);
+  expect(await reconcile(c.order, c.masterId, "canceled", "verified", c.account)).toBe(
+    "unverified",
+  );
+  await db.query("select save_sandbox_beluga_cancellation(null,$1,$2,'canceled')", [
+    c.order,
+    c.masterId,
+  ]);
+  expect(await reconcile(c.order, c.masterId, "canceled", "verified", c.account)).toBe("refund");
+  await c.notify("CONSULT_CANCELED");
+  expect(await reconcile(c.order, c.masterId, "canceled", "verified", c.account)).toBe(
+    "processing",
+  );
+  for (let i = 0; i < 2; i++)
+    await db.query(
+      "select save_stripe_order_refund($1,$2,'test',$3,19900,'usd','re_expiry','succeeded')",
+      [c.order, c.account, "pi_" + c.order],
+    );
+  expect(await c.due()).toEqual([]);
+  expect(
+    (
+      await db.query("select kind from checkout_email_deliveries where order_id=$1 order by kind", [
+        c.order,
+      ])
+    ).rows,
+  ).toEqual([{ kind: "cancellation" }, { kind: "payment" }, { kind: "refund" }]);
+});
+
+it("requires explicit not-found and no local reservation to expire unopened orders, and blocks a late first click", async () => {
+  const c = await expiryCase("unopened", "none");
+  await c.age();
+  await c.due();
+  expect(await c.claim("incomplete")).toBe("unverified");
+  expect(await c.claim("unverified")).toBe("unverified");
+  expect(await c.cancellation()).toEqual([]);
+  expect(await c.claim("missing")).toBe("unopened");
+  await expect(
+    db.query("insert into beluga_visits(master_id,environment,order_id) values($1,'test',$2)", [
+      c.masterId,
+      c.order,
+    ]),
+  ).rejects.toThrow(/expired/);
+  expect(await c.cancellation()).toEqual([
+    { master_id: null, intake_expired: true, outcome: "uncertain" },
+  ]);
+  expect(await reconcile(c.order, c.masterId, "canceled", "verified", c.account)).toBe(
+    "unverified",
+  );
+  expect(await reconcile(c.order, c.masterId, "missing", "verified", c.account)).toBe("refund");
+  expect(await reconcile(c.order, c.masterId, "missing", "verified", c.account)).toBe("processing");
+});
+
+it.each(["pending", "uncertain", "created"])(
+  "does not treat a %s reservation without settled failure evidence as an unopened order",
+  async (status) => {
+    const c = await expiryCase("missing-" + status, status);
+    await c.age();
+    await c.due();
+    expect(await c.claim("missing")).toBe(status === "created" ? "conflict" : "unverified");
+    expect(await c.cancellation()).toEqual([]);
+  },
+);
+
+it.each(["failed", "uncertain"])(
+  "expires a settled %s creation after two explicit missing reads and blocks a late retry",
+  async (status) => {
+    const c = await expiryCase("settled-" + status, status);
+    await db.query(
+      "update beluga_visits set creation_attempted_at=now()-interval '1 day',creation_error_code=$2 where order_id=$1",
+      [c.order, status === "failed" ? "request_rejected" : "timeout"],
+    );
+    await c.age();
+    await c.due();
+    expect(await c.claim("unverified")).toBe("unverified");
+    expect(await c.claim("missing")).toBe("unopened");
+    expect(await c.cancellation()).toEqual([
+      { master_id: null, intake_expired: true, outcome: "uncertain" },
+    ]);
+    await expect(
+      db.query(
+        "update beluga_visits set creation_status='uncertain',creation_retry_attempted=true,creation_attempted_at=now(),creation_error_code=null where order_id=$1",
+        [c.order],
+      ),
+    ).rejects.toThrow(/expired/);
+    expect(await reconcile(c.order, c.masterId, "unverified", "verified", c.account)).toBe(
+      "unverified",
+    );
+    expect(await reconcile(c.order, c.masterId, "missing", "verified", c.account)).toBe("refund");
+    expect(await reconcile(c.order, c.masterId, "missing", "verified", c.account)).toBe(
+      "processing",
+    );
+  },
+);
+it("does not use a stale not-found when a retry started during verification", async () => {
+  const c = await expiryCase("retry-in-flight", "uncertain");
+  await db.query(
+    "update beluga_visits set creation_attempted_at=now()-interval '1 day',creation_error_code='timeout' where order_id=$1",
+    [c.order],
+  );
+  await c.age();
+  await c.due();
+  await db.query(
+    "update beluga_visits set creation_attempted_at=now(),creation_retry_attempted=true,creation_error_code=null where order_id=$1",
+    [c.order],
+  );
+  expect(await c.claim("missing")).toBe("unverified");
+  expect(await c.cancellation()).toEqual([]);
+});
+it("routes a duplicate master ID followed by a missing read to review", async () => {
+  const c = await expiryCase("duplicate-not-found", "uncertain");
+  await db.query(
+    "update beluga_visits set creation_attempted_at=now()-interval '1 day',creation_error_code='duplicate_master_id' where order_id=$1",
+    [c.order],
+  );
+  await c.age();
+  await c.due();
+  expect(await c.claim("missing")).toBe("conflict");
+  expect(await c.cancellation()).toEqual([]);
+});
+
+it("recovers submitted intake from Visit data without saving any answers", async () => {
+  const c = await expiryCase("submitted");
+  await c.age();
+  await c.due();
+  expect(await c.claim("submitted")).toBe("submitted");
+  expect(await c.claim("incomplete")).toBe("unavailable");
+  expect(
+    (
+      await db.query(
+        "select intake_confirmed_at is not null confirmed,form_link from beluga_visits where master_id=$1",
+        [c.masterId],
+      )
+    ).rows,
+  ).toEqual([{ confirmed: true, form_link: null }]);
+  expect(await c.cancellation()).toEqual([]);
+});
+
+it.each(["FORM_SUBMITTED", "CONSULT_CONCLUDED", "RX_WRITTEN", "PHARMACY_ORDER_SHIPPED"])(
+  "honors %s received while checking the intake",
+  async (event) => {
+    const c = await expiryCase("late" + event);
+    await c.age();
+    await c.due();
+    await c.notify(event);
+    expect(await c.claim()).toBe(
+      event === "FORM_SUBMITTED"
+        ? "submitted"
+        : event === "CONSULT_CONCLUDED"
+          ? "conflict"
+          : "pharmacy",
+    );
+    expect(await c.cancellation()).toEqual([]);
+  },
+);
+
+it("blocks a refund and sends a submission racing the cancellation POST to review", async () => {
+  const c = await expiryCase("race");
+  await c.age();
+  await c.due();
+  expect(await c.claim()).toBe("cancel");
+  await c.notify("FORM_SUBMITTED");
+  await c.notify("CONSULT_CANCELED");
+  expect(await reconcile(c.order, c.masterId, "canceled", "verified", c.account)).toBe("conflict");
+  expect(await c.details()).toMatchObject({ reviewReason: "conflict", intakeExpiry: true });
+  expect(
+    (await db.query("select kind from checkout_email_deliveries where order_id=$1", [c.order]))
+      .rows,
+  ).toEqual([{ kind: "payment" }]);
+});
+
+it.each(["submitted", "live", "confirmed"])("excludes %s from the expiry worker", async (kind) => {
+  const c = await expiryCase("skipped" + kind, "created", kind === "live" ? "live" : "test");
+  await c.age();
+  if (kind === "submitted") await c.notify("FORM_SUBMITTED");
+  if (kind === "confirmed")
+    await db.query("update beluga_visits set intake_confirmed_at=now() where master_id=$1", [
+      c.masterId,
+    ]);
+  expect(await c.due()).toEqual([]);
+  expect(await c.claim()).toBe("unavailable");
+  expect(await c.cancellation()).toEqual([]);
+});
+
+it("stops a prior partial refund, flags it for review and never cancels the visit", async () => {
+  const c = await expiryCase("partial");
+  await c.age();
+  await c.due();
+  await db.query(
+    "insert into stripe_order_refunds(stripe_refund_id,order_id,amount_cents,status) values('re_day14',$1,1000,'succeeded')",
+    [c.order],
+  );
+  expect(await c.claim()).toBe("payment");
+  expect(await c.cancellation()).toEqual([]);
+  expect(await c.details()).toMatchObject({ expiryReview: "payment", availableCents: 18900 });
+});
+
+it("bounds failed eligibility checks and shows an unresolved expiry for staff", async () => {
+  const c = await expiryCase("timeout");
+  await c.age();
+  for (let i = 0; i < 6; i++) {
+    if (i)
+      await db.query("update checkout_intake_expiries set next_check_at=now() where order_id=$1", [
+        c.order,
+      ]);
+    expect(await c.due()).toEqual([{ order_id: c.order, kind: "expiry" }]);
+    expect(await c.claim("unverified")).toBe("unverified");
+  }
+  expect(await c.due()).toEqual([]);
+  expect(await c.cancellation()).toEqual([]);
+  expect(await c.details()).toMatchObject({ expiryReview: "unverified" });
+});
+
+async function activateForTest(account: string, run: () => Promise<void>) {
+  // The test database starts with an empty release switch.
+  await db.query("insert into live_refund_activation(stripe_account_id,enabled) values ($1,true)", [
+    account,
+  ]);
+  try {
+    await run();
+  } finally {
+    await db.query("delete from live_refund_activation where stripe_account_id=$1", [account]);
+  }
+}
+
+it("denies production execution by default, even to the API service role", async () => {
+  const { rows } = await db.query(`select refund_actions_enabled('live','acct_real') enabled,
+    refund_actions_enabled('test','acct_test') sandbox,
+    has_table_privilege('service_role','live_refund_activation','INSERT,UPDATE,DELETE') writable`);
+  expect(rows).toEqual([{ enabled: false, sandbox: true, writable: false }]);
+  for (const fn of [
+    "apply_stripe_order_checkout_event(text,text,text,text,uuid,text,text,integer,text)",
+    "record_checkout_authorization(text,text,uuid,text,text,integer,text)",
+    "reconcile_checkout_authorization(text,text,uuid,text,text,integer,text,uuid,boolean)",
+    "claim_beluga_cancellation(text,uuid,uuid,text,boolean)",
+    "claim_admin_refund(text,uuid,uuid,text,uuid,integer,integer)",
+    "save_beluga_cancellation(text,text,uuid,uuid,text,text,boolean)",
+    "refund_actions_enabled(text,text)",
+  ]) {
+    expect(
+      (
+        await db.query(
+          "select has_function_privilege('anon',$1,'execute') a, has_function_privilege('authenticated',$1,'execute') b",
+          [fn],
+        )
+      ).rows,
+    ).toEqual([{ a: false, b: false }]);
+  }
+});
+
+it("processes only the activated account and keeps live cancellation and payment receipts isolated", async () => {
+  const account = "acct_cancelLive";
+  const disabled = await cancellationVisit("before-activation", "live", account);
+  await disabled.notify();
+  expect(await disabled.status()).toEqual([]);
+  await activateForTest(account, async () => {
+    const c = await cancellationVisit("after-activation", "live", account);
+    await c.notify();
+    await c.notify();
+    const due = async (mode: string, acct = account) =>
+      (await db.query("select * from due_checkout_refunds($1,$2)", [mode, acct])).rows;
+    expect(await due("test")).toEqual([]);
+    expect(await due("live", "acct_other")).toEqual([]);
+    expect(await due("live")).toEqual([{ kind: "cancellation", order_id: c.order }]);
+    expect(
+      (await db.query("select * from sandbox_beluga_cancellations where order_id=$1", [c.order]))
+        .rows,
+    ).toEqual([]);
+    const claim = async (mode: string) =>
+      (
+        await db.query(
+          "select reconcile_order_cancellation($1,$2,$3,$4,$5,19900,'canceled','verified') result",
+          [mode, c.order, c.masterId, account, "pi_" + c.order],
+        )
+      ).rows;
+    expect(await claim("test")).toEqual([{ result: "unavailable" }]);
+    expect(await claim("live")).toEqual([{ result: "refund" }]);
+    expect(await claim("live")).toEqual([{ result: "processing" }]);
+    await db.query(
+      "select save_stripe_order_refund($1,$2,'live',$3,19900,'usd','re_live_auto','succeeded')",
+      [c.order, account, "pi_" + c.order],
+    );
+    expect(await claim("live")).toEqual([{ result: "refunded" }]);
+    expect(await claimEmail(c.order, "test")).toBeUndefined();
+    expect(
+      (
+        await db.query(
+          "select kind from checkout_email_deliveries where order_id=$1 order by kind",
+          [c.order],
+        )
+      ).rows,
+    ).toEqual([{ kind: "cancellation" }, { kind: "payment" }, { kind: "refund" }]);
+  });
+});
+
+it("keeps real manual partial and full refunds with owners, never existing Sandbox grants", async () => {
+  const account = "acct_ownerLive";
+  const actor = crypto.randomUUID();
+  const id = await reserve("live-owner", "live", account);
+  await apply(id, { mode: "live", account });
+  await db.query(
+    "insert into auth.users(id,email,email_confirmed_at) values($1,'owner@example.test',now())",
+    [actor],
+  );
+  await db.query(
+    "insert into admin_roles(user_id,role,view_orders,manage_order_refunds) values ($1,'staff',true,true)",
+    [actor],
+  );
+  const request = crypto.randomUUID();
+  const claim = (key = request, amount = 5000, balance = 19900) =>
+    db.query("select claim_admin_refund('live',$1,$2,$3,$4,$5,$6)", [
+      actor,
+      id,
+      account,
+      key,
+      amount,
+      balance,
+    ]);
+  const save = (key: string, amount: number, mode = "live") =>
+    db.query("select save_admin_refund($1,$2,$3,$4,$5,$6,'usd',$7,'succeeded')", [
+      mode,
+      key,
+      id,
+      account,
+      "pi_" + id,
+      amount,
+      "re_" + key,
+    ]);
+  await activateForTest(account, async () => {
+    await expect(claim()).rejects.toThrow(/permission/);
+    await db.query("update admin_roles set role='owner' where user_id=$1", [actor]);
+    await expect(
+      db.query("select claim_admin_sandbox_refund($1,$2,$3,$4,5000,19900)", [
+        actor,
+        id,
+        account,
+        request,
+      ]),
+    ).rejects.toThrow();
+    await claim();
+    await expect(save(request, 5000, "test")).rejects.toThrow();
+    await save(request, 5000);
+    await expect(claim(crypto.randomUUID())).rejects.toThrow(/balance/);
+    const rest = crypto.randomUUID();
+    await claim(rest, 14900, 14900);
+    await db.exec("update live_refund_activation set enabled=false");
+    await expect(claim(rest, 14900, 14900)).rejects.toThrow(/permission/);
+    // Already-issued Stripe receipts are still recorded when operations are paused.
+    await save(rest, 14900);
+    expect(
+      (
+        await db.query(
+          "select payment_status,refunded_amount_cents from order_overviews where id=$1",
+          [id],
+        )
+      ).rows,
+    ).toEqual([{ payment_status: "refunded", refunded_amount_cents: 19900 }]);
+  });
+});
+
+it("calculates the disclosed partial amount for a live referral only after activation", async () => {
+  await activateForTest("acct_referralLivePartial", async () => {
+    const c = await referralCase("LivePartial", { mode: "live" });
+    await c.notify();
+    expect(await c.due()).toEqual([{ order_id: c.order, kind: "referral" }]);
+    const job = await c.claim();
+    expect(job).toMatchObject({ state: "refund", amountCents: 15000 });
+    await c.save(job.operationId, "succeeded");
+    expect(await c.details()).toMatchObject({ availableCents: 4900, referralStatus: "succeeded" });
+    expect(await c.claim()).toEqual({ state: "recorded" });
+  });
+});
+
+it("leases a live day-14 intake only for the correct account and respects a pause", async () => {
+  await activateForTest("acct_expiryLiveDeadline", async () => {
+    const c = await expiryCase("LiveDeadline", "created", "live");
+    await c.age();
+    expect(await c.due()).toEqual([{ order_id: c.order, kind: "expiry" }]);
+    await db.exec("update live_refund_activation set enabled=false");
+    expect(await c.claim()).toBe("unavailable");
+    await db.exec("update live_refund_activation set enabled=true");
+    expect(await c.claim()).toBe("cancel");
+    await expect(
+      db.query("select save_sandbox_beluga_cancellation(null,$1,$2,'canceled')", [
+        c.order,
+        c.masterId,
+      ]),
+    ).rejects.toThrow();
+    await db.query("select save_beluga_cancellation('live',$1,null,$2,$3,'canceled')", [
+      c.account,
+      c.order,
+      c.masterId,
+    ]);
+    expect(await c.claim()).toBe("unavailable");
+  });
+});
+
+it.each(["live", "test"])(
+  "holds never count as a payment or a refund and release only once in %s",
+  async (mode) => {
+    const account = "acct_hold" + mode;
+    const order = await reserve("hold-" + mode, mode, account);
+    const session = "cs_" + mode + "_" + order;
+    const id = "pi_" + order;
+    const register = () =>
+      db.query("select record_checkout_authorization($1,$2,$3,$4,$5,19900,$6) result", [
+        mode,
+        account,
+        order,
+        session,
+        id,
+        "evt_" + order,
+      ]);
+    const check = async (result: string, unopened = false, actor: string | null = null) =>
+      (
+        await db.query(
+          "select reconcile_checkout_authorization($1,$2,$3,$4,$5,19900,$6,$7,$8) state",
+          [mode, account, order, session, id, result, actor, unopened],
+        )
+      ).rows;
+    const due = async () =>
+      (await db.query("select * from due_checkout_refunds($1,$2)", [mode, account])).rows;
+    expect((await register()).rows).toEqual([{ result: "authorized" }]);
+    expect((await register()).rows).toEqual([{ result: "ignored" }]);
+    // A different event ID must not promote an existing hold.
+    expect(await apply(order, { mode, account, session })).toBe("ignored");
+    expect(
+      (await db.query("select checkout_intake_deadline($1,$2) deadline", [order, account])).rows,
+    ).toEqual([{ deadline: null }]);
+    await expect(
+      db.query("select claim_stripe_order_refund($1,$2,$3)", [order, account, mode]),
+    ).rejects.toThrow();
+    expect(await due()).toEqual([]);
+    if (mode === "live")
+      expect(await check("authorized", true)).toEqual([{ state: "unavailable" }]);
+    await activateForTest(account, async () => {
+      expect(await check("authorized", true)).toEqual([{ state: "authorized" }]);
+      await db.query(
+        "update stripe_order_checkout set authorized_at=now()-interval '336 hours' where order_id=$1",
+        [order],
+      );
+      await db.query(
+        "update stripe_order_checkout set authorization_check_at=now() where order_id=$1",
+        [order],
+      );
+      expect(await due()).toEqual([{ order_id: order, kind: "authorization" }]);
+      expect(await due()).toEqual([]);
+      expect(await check("authorized")).toEqual([{ state: "verify_intake" }]);
+      await expect(check("authorized", true, crypto.randomUUID())).rejects.toThrow(/permission/);
+      expect(await check("authorized", true)).toEqual([{ state: "release" }]);
+      expect(await check("authorized", true)).toEqual([{ state: "processing" }]);
+      expect(await check("released")).toEqual([{ state: "released" }]);
+      expect(await check("released")).toEqual([{ state: "released" }]);
+      expect((await register()).rows).toEqual([{ result: "ignored" }]);
+      expect(await apply(order, { mode, account, session, event: "evt_" + order })).toBe("ignored");
+      expect(
+        (
+          await db.query(
+            "select status,payment_status,refunded_amount_cents from order_overviews where id=$1",
+            [order],
+          )
+        ).rows,
+      ).toEqual([{ status: "cancelled", payment_status: "released", refunded_amount_cents: 0 }]);
+      expect(await claimEmail(order, mode)).toMatchObject({ kind: "cancellation" });
+      expect(await claimEmail(order, mode)).toBeUndefined();
+    });
+  },
+);
+
+it.each([false, true])(
+  "records a delayed capture once with a previously registered hold = %s",
+  async (registered) => {
+    const order = await reserve("delayed-capture-" + registered);
+    const session = "cs_test_" + order;
+    const intent = "pi_" + order;
+    const event = "evt_" + order;
+    const binding = [ACCOUNT, order, session, intent];
+    await db.query("select bind_stripe_order_session($1,$2,$3)", [order, ACCOUNT, session]);
+    if (registered) {
+      await db.query("select record_checkout_authorization('test',$1,$2,$3,$4,19900,$5)", [
+        ...binding,
+        event,
+      ]);
+    }
+    await expect(apply(order, { event, session: "cs_test_other" })).rejects.toThrow();
+    await expect(apply(order, { event, account: "acct_other" })).rejects.toThrow();
+    await expect(apply(order, { event, amount: 19899 })).rejects.toThrow();
+    expect(await apply(order, { event })).toBe("applied");
+    const state = async () =>
+      (
+        await db.query(
+          `select o.status, q.payment_status, q.authorization_check_at,
+                e.event_id, e.received_at, x.next_check_at,
+                x.next_check_at = e.received_at + interval '336 hours' as full_window
+           from stripe_order_checkout q join orders o on o.id = q.order_id
+           join stripe_order_checkout_events e using (order_id)
+           join checkout_intake_expiries x using (order_id)
+          where q.order_id = $1`,
+          [order],
+        )
+      ).rows;
+    const first = await state();
+    expect(first).toEqual([
+      expect.objectContaining({
+        status: "paid",
+        payment_status: "paid",
+        authorization_check_at: null,
+        event_id: event,
+        full_window: true,
+      }),
+    ]);
+    expect(await apply(order, { event })).toBe("duplicate");
+    await db.query(
+      "select reconcile_checkout_authorization('test',$1,$2,$3,$4,19900,'paid',null,false)",
+      binding,
+    );
+    expect(await state()).toEqual(first);
+    expect(await claimEmail(order)).toMatchObject({ kind: "payment" });
+    expect(await claimEmail(order)).toBeUndefined();
+  },
+);
+
+it("reconciles a capture that wins the race with release without canceling the paid order", async () => {
+  const account = "acct_capture";
+  const order = await reserve("capture-race", "test", account);
+  const binding = [account, order, "cs_test_" + order, "pi_" + order];
+  await db.query("select record_checkout_authorization('test',$1,$2,$3,$4,19900,$5)", [
+    ...binding,
+    "evt_" + order,
+  ]);
+  expect(await claimEmail(order)).toBeUndefined();
+  const reconcile = async (state: string) =>
+    (
+      await db.query<{ state: string }>(
+        "select reconcile_checkout_authorization('test',$1,$2,$3,$4,19900,$5,null,false) state",
+        [...binding, state],
+      )
+    ).rows[0].state;
+  await db.query(
+    "update stripe_order_checkout set authorized_at=now()-interval '5 days' where order_id=$1",
+    [order],
+  );
+  expect(
+    (await db.query("select checkout_intake_deadline($1,$2) deadline", [order, account])).rows,
+  ).toEqual([{ deadline: null }]);
+  expect(await reconcile("paid")).toBe("paid");
+  const { rows } = await db.query(
+    "select next_check_at between now()+interval '336 hours'-interval '10 seconds' and now()+interval '336 hours' as full_window from checkout_intake_expiries where order_id=$1",
+    [order],
+  );
+  expect(rows).toEqual([{ full_window: true }]);
+  expect(await reconcile("released")).toBe("unavailable");
+  expect(
+    (await db.query("select status,payment_status from order_overviews where id=$1", [order])).rows,
+  ).toEqual([{ status: "paid", payment_status: "paid" }]);
+  expect(await claimEmail(order)).toMatchObject({ kind: "payment" });
+  expect(await claimEmail(order)).toBeUndefined();
 });

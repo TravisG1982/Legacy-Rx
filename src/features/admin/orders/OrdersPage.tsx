@@ -5,7 +5,7 @@ import { AdminOrderExport } from "./AdminOrderExport";
 import { AdminOrderNotes } from "./AdminOrderNotes";
 import { AdminOrderSummary } from "./AdminOrderSummary";
 import { AdminStripeFinancialExport } from "./AdminStripeFinancialExport";
-import { AdminSandboxRefund } from "./AdminSandboxRefund";
+import { AdminOrderRefund } from "./AdminOrderRefund";
 import { ClinicalProgress, PaymentProgress } from "@/features/orders/OrderProgress";
 import { FulfillmentProgress } from "@/features/orders/FulfillmentProgress";
 import { useVisibleOrderRefresh } from "@/features/orders/use-visible-order-refresh";
@@ -106,7 +106,7 @@ function OrdersTable({
     result: Awaited<ReturnType<typeof refreshAdminOrderProgress>>;
   }>();
   const currentRefresh = refresh?.base === base ? refresh.result : undefined;
-  const { orders, hasNextPage, sandboxAvailable, visitDiagnosticsUnavailable } =
+  const { orders, hasNextPage, sandboxAvailable, liveRefunds, visitDiagnosticsUnavailable } =
     currentRefresh?.forbidden === false ? currentRefresh.page : base;
 
   useVisibleOrderRefresh(async () => {
@@ -242,7 +242,7 @@ function OrdersTable({
                       "Clinical updates",
                       "Fulfillment",
                       ...(canManageNotes && !sandbox ? ["Notes"] : []),
-                      ...(sandbox ? ["Sandbox refund"] : []),
+                      ...(sandbox ? ["Sandbox refund"] : liveRefunds ? ["Live payment"] : []),
                     ].map((label) => (
                       <th key={label} scope="col" className="px-3 py-3">
                         {label}
@@ -278,12 +278,18 @@ function OrdersTable({
                           <AdminOrderNotes orderId={order.id} orderNumber={order.order_number} />
                         </td>
                       )}
-                      {sandbox && (
+                      {(sandbox || liveRefunds) && (
                         <td className="px-3 py-3">
-                          {(order.payment_status === "paid" ||
-                            order.payment_status === "refunded") && (
-                            <AdminSandboxRefund orderId={order.id} onRefund={() => load(filter)} />
-                          )}
+                          {order.environment === (sandbox ? "stripe_test" : "stripe_live") &&
+                            (order.payment_status === "paid" ||
+                              order.payment_status === "authorized" ||
+                              order.payment_status === "refunded") && (
+                              <AdminOrderRefund
+                                key={order.payment_status}
+                                orderId={order.id}
+                                onRefund={() => load(filter)}
+                              />
+                            )}
                         </td>
                       )}
                     </tr>

@@ -31,6 +31,7 @@ const fixture = vi.hoisted(() => ({
   belugaFilters: [] as Array<[operator: string, column: string, value: unknown]>,
   belugaRows: [] as Array<Record<string, unknown>>,
   belugaLookupFailed: false,
+  liveEnabled: false,
   stripeMode: "live" as "test" | "live",
   sandboxRefunds: [] as object[],
   closedSandboxRefunds: [] as object[],
@@ -150,6 +151,7 @@ vi.mock("@/integrations/supabase/client.server", () => ({
       throw new Error(`Unexpected table ${table}`);
     },
     rpc: async (name: string, args: { p_actor_id: string; p_lead_ids?: string[] }) => {
+      if (name === "refund_actions_enabled") return { data: fixture.liveEnabled };
       if (name === "export_admin_orders")
         return {
           data: [
@@ -212,19 +214,25 @@ vi.mock("@/features/checkout/stripe-checkout-config.server", () => ({
     accountId: async () => "acct_sandbox",
   }),
 }));
+vi.mock("@/features/checkout/order-cancellation.server", () => ({
+  cancelOrderVisit: vi.fn(async () => ({ outcome: "canceled" })),
+}));
+vi.mock("@/features/checkout/stripe-authorization.server", () => ({
+  reconcileAuthorization: vi.fn(async () => "released"),
+}));
 vi.mock("@/features/checkout/stripe-order-refunds.server", () => ({
-  loadAdminSandboxRefundPayment: async () => ({
+  loadAdminRefundPayment: async () => ({
     canResumeEarlierFullRefund: fixture.canResumeEarlierFullRefund,
   }),
   refundStripeOrder: async (account: { mode: string; accountId: string }, orderId: string) => {
     fixture.resumedFullRefunds.push({ mode: account.mode, accountId: account.accountId, orderId });
     return "succeeded";
   },
-  refundSandboxOrder: async (account: { mode: string }, input: object) => {
+  refundOrderManually: async (account: { mode: string }, input: object) => {
     fixture.sandboxRefunds.push({ mode: account.mode, ...input });
     return "succeeded";
   },
-  closeReviewedSandboxRefund: async (account: { mode: string }, input: object) => {
+  closeReviewedRefund: async (account: { mode: string }, input: object) => {
     fixture.closedSandboxRefunds.push({ mode: account.mode, ...input });
     return "closed";
   },
@@ -263,8 +271,11 @@ const handlers = {
   changeAdminStaff: staffFns.changeAdminStaff_createServerFn_handler,
   exportAdminOrders: exportFns.exportAdminOrders_createServerFn_handler,
   exportStripeTransactions: financialFns.exportStripeTransactions_createServerFn_handler,
-  submitAdminSandboxRefund: refundFns.submitAdminSandboxRefund_createServerFn_handler,
-  closeAdminSandboxRefund: refundFns.closeAdminSandboxRefund_createServerFn_handler,
+  getAdminOrderRefund: refundFns.getAdminOrderRefund_createServerFn_handler,
+  cancelAdminOrder: refundFns.cancelAdminOrder_createServerFn_handler,
+  releaseAdminAuthorization: refundFns.releaseAdminAuthorization_createServerFn_handler,
+  submitAdminOrderRefund: refundFns.submitAdminOrderRefund_createServerFn_handler,
+  closeAdminOrderRefund: refundFns.closeAdminOrderRefund_createServerFn_handler,
   resumeAdminSandboxFullRefund: refundFns.resumeAdminSandboxFullRefund_createServerFn_handler,
 };
 
@@ -287,13 +298,16 @@ const payloads: Record<keyof typeof handlers, unknown> = {
     status: "all",
     sandbox: false,
   },
-  submitAdminSandboxRefund: {
+  getAdminOrderRefund: { orderId: leadId },
+  cancelAdminOrder: { orderId: leadId, confirmed: true },
+  releaseAdminAuthorization: { orderId: leadId, confirmed: true },
+  submitAdminOrderRefund: {
     orderId: leadId,
     requestId: "df575303-79ee-42d7-ba08-d43e9b7559a6",
     amountCents: 250,
     expectedAvailableCents: 500,
   },
-  closeAdminSandboxRefund: {
+  closeAdminOrderRefund: {
     orderId: leadId,
     requestId: "df575303-79ee-42d7-ba08-d43e9b7559a6",
     reviewedInStripe: true,
@@ -346,6 +360,7 @@ function outcome(result: { result?: unknown; error?: Error }): HandlerOutcome {
 }
 
 beforeEach(() => {
+  fixture.liveEnabled = false;
   fixture.role = { ...none, role: "owner" };
   fixture.aal = "aal2";
   fixture.factors = [{ factor_type: "totp", status: "verified" }];
@@ -426,6 +441,7 @@ describe("direct admin server functions", () => {
       orders: [],
       hasNextPage: false,
       sandboxAvailable: false,
+      liveRefunds: false,
       visitDiagnosticsUnavailable: false,
     });
     expect((await call("listAdminStaff")).error).toBeTruthy();
@@ -623,16 +639,16 @@ describe("direct admin server functions", () => {
   it("requires Sandbox refund permission and rejects a live Stripe connection", async () => {
     fixture.role = { ...none, view_orders: true };
     fixture.stripeMode = "test";
-    expect((await call("submitAdminSandboxRefund")).error).toBeTruthy();
+    expect((await call("submitAdminOrderRefund")).error).toBeTruthy();
     fixture.role.manage_order_refunds = true;
     fixture.stripeMode = "live";
-    expect((await call("submitAdminSandboxRefund")).error).toBeTruthy();
+    expect((await call("submitAdminOrderRefund")).error).toBeTruthy();
     expect(fixture.sandboxRefunds).toEqual([]);
     fixture.stripeMode = "test";
-    expect((await call("submitAdminSandboxRefund")).result).toBe("succeeded");
+    expect((await call("submitAdminOrderRefund")).result).toBe("succeeded");
     expect(fixture.sandboxRefunds).toEqual([
       {
-        ...(payloads.submitAdminSandboxRefund as object),
+        ...(payloads.submitAdminOrderRefund as object),
         actorId,
         mode: "test",
       },
@@ -640,7 +656,7 @@ describe("direct admin server functions", () => {
   });
 
   it("closes only reviewed Sandbox requests with the authenticated actor", async () => {
-    const action = "closeAdminSandboxRefund";
+    const action = "closeAdminOrderRefund";
     const payload = payloads[action] as { orderId: string; requestId: string };
     fixture.role = { ...none, view_orders: true };
     fixture.stripeMode = "test";
@@ -683,6 +699,42 @@ describe("direct admin server functions", () => {
       object_id: leadId,
       result: "success",
     });
+  });
+
+  it("does not upgrade Sandbox staff and requires an activated live account and verified owner MFA", async () => {
+    vi.stubEnv("BELUGA_WEBHOOK_MODE", "live");
+    vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "true");
+    vi.stubEnv("BELUGA_WEBHOOK_SECRET", "x".repeat(32));
+    vi.stubEnv("BELUGA_PRODUCTION_API_KEY", "fake");
+    try {
+      expect((await call("submitAdminOrderRefund")).error).toBeTruthy();
+      fixture.liveEnabled = true;
+      fixture.role = { ...none, view_orders: true, manage_order_refunds: true };
+      expect((await call("submitAdminOrderRefund")).error).toBeTruthy();
+      expect((await call("getAdminOrderRefund")).error).toBeTruthy();
+      fixture.role = { ...none, role: "owner" };
+      fixture.aal = "aal1";
+      expect((await call("submitAdminOrderRefund")).error).toBeTruthy();
+      expect(fixture.sandboxRefunds).toHaveLength(0);
+      fixture.aal = "aal2";
+      expect(
+        (
+          await call("submitAdminOrderRefund", {
+            ...(payloads.submitAdminOrderRefund as object),
+            mode: "test",
+          })
+        ).result,
+      ).toBe("succeeded");
+      expect(fixture.sandboxRefunds).toMatchObject([{ mode: "live", actorId }]);
+      expect((await call("cancelAdminOrder")).result).toEqual({ outcome: "canceled" });
+      expect(
+        (await call("releaseAdminAuthorization", { orderId: leadId, confirmed: false })).error,
+      ).toBeTruthy();
+      expect((await call("releaseAdminAuthorization")).result).toBe("released");
+      expect((await call("resumeAdminSandboxFullRefund")).error).toBeTruthy();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("passes owner grants to the audited RPC and rejects incompatible permissions", async () => {

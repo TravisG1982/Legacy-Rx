@@ -1,3 +1,4 @@
+import { refundPolicyVersion } from "./refund-policy";
 import { runWithStartContext } from "@tanstack/start-storage-context";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { tphMonthlyOffer } from "@/features/catalog/tph-monthly.server";
@@ -64,9 +65,16 @@ const request = (callback: () => unknown) =>
     { contextAfterGlobalMiddlewares: {}, request: new Request("http://localhost") } as never,
     callback,
   ) as Promise<{ result?: unknown; error?: unknown }>;
+const reviewFor = (quotedAmount: number) => ({
+  accepted: true,
+  version: refundPolicyVersion,
+  quotedAmount,
+});
 const start = () =>
   request(() =>
-    handlers.startCheckout_createServerFn_handler({ data: { med: "sema", plan: "3", email } }),
+    handlers.startCheckout_createServerFn_handler({
+      data: { med: "sema", plan: "3", email, review: reviewFor(50670) },
+    }),
   );
 const intake = () =>
   request(() => handlers.openCheckoutIntake_createServerFn_handler({ data: { orderId } }));
@@ -153,6 +161,66 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it.each([
+  undefined,
+  {},
+  { ...reviewFor(50670), accepted: false },
+  { ...reviewFor(50670), accepted: "true" },
+  { ...reviewFor(50670), version: "previous" },
+  { ...reviewFor(50670), quotedAmount: undefined },
+  reviewFor(4899),
+  reviewFor(50670.5),
+])("rejects invalid checkout acknowledgement %j before reserving an order", async (review) => {
+  const result = await request(() =>
+    handlers.startCheckout_createServerFn_handler({
+      data: { med: "sema", plan: "3", email, review },
+    }),
+  );
+  expect(result.error).toBeTruthy();
+  expect(mocks.begin).not.toHaveBeenCalled();
+});
+
+it("does not trust a client-supplied fee or acceptance time", async () => {
+  const review = { ...reviewFor(50670), fee: 1, acceptedAt: "2020-01-01" };
+  const result = await request(() =>
+    handlers.startCheckout_createServerFn_handler({
+      data: { med: "sema", plan: "3", email, review },
+    }),
+  );
+  expect(result.error).toBeUndefined();
+  expect(mocks.begin.mock.calls[0][1].review).toEqual(reviewFor(50670));
+});
+
+it("requests review only on an owned pending order without a current receipt", async () => {
+  const pending = { ...payment, payment_status: "pending", amount_cents: 50670 };
+  mocks.getPayment.mockResolvedValueOnce(pending);
+  expect((await read()).result).toMatchObject({
+    status: "pending_payment",
+    reviewAmountCents: 50670,
+  });
+  mocks.getPayment.mockResolvedValueOnce({
+    ...pending,
+    consultation_fee_cents: 4900,
+    refund_policy_accepted_at: "2026-12-17T12:00:00Z",
+    refund_policy_version: refundPolicyVersion,
+  });
+  expect((await read()).result).toMatchObject({
+    status: "pending_payment",
+    reviewAmountCents: null,
+  });
+  expect((await read()).result).toMatchObject({ status: "paid", reviewAmountCents: null });
+});
+
+it("rejects a forged review on resume and checks ownership before continuing", async () => {
+  const resume = (review: unknown) =>
+    request(() => handlers.resumeCheckout_createServerFn_handler({ data: { orderId, review } }));
+  expect((await resume({ ...reviewFor(50670), accepted: false })).error).toBeTruthy();
+  expect(mocks.getPayment).not.toHaveBeenCalled();
+  mocks.getPayment.mockRejectedValueOnce(new Error("Order is unavailable."));
+  expect((await resume(reviewFor(50670))).error).toEqual(new Error("Order is unavailable."));
+  expect(mocks.getPayment).toHaveBeenCalledWith(orderId, "test", { id: "owner", email });
+});
+
 it("requires a verified Sandbox account and validates the configured intake before payment", async () => {
   mocks.getUser.mockResolvedValueOnce({ data: { user: { id: "owner", email } } });
   expect((await start()).error).toBeTruthy();
@@ -200,14 +268,15 @@ it("quotes the configured monthly price and passes only the accepted offer to ch
   expect(mocks.begin).not.toHaveBeenCalled();
   const start = await request(() =>
     handlers.startCheckout_createServerFn_handler({
-      data: { ...data, quotedAmount: 34900, quotedOffer: offerKey },
+      data: { ...data, review: reviewFor(34900), quotedOffer: offerKey },
     }),
   );
   expect(start.result).toEqual({ url: "https://checkout.stripe.com/example" });
   expect(mocks.begin).toHaveBeenCalledWith(
     { mode: "test" },
     expect.objectContaining({
-      branded: { expectedAmount: 34900, offer: terms },
+      review: reviewFor(34900),
+      branded: terms,
     }),
   );
 });
@@ -255,7 +324,7 @@ it("quotes only the activated TPH Favorite and rechecks server-side coverage aft
         data: {
           ...data,
           state: "Kansas",
-          quotedAmount: quote.amountCents,
+          review: reviewFor(quote.amountCents),
           quotedOffer: quote.offerKey,
         },
       }),
@@ -273,7 +342,8 @@ it("quotes only the activated TPH Favorite and rechecks server-side coverage aft
   expect(mocks.begin).toHaveBeenCalledExactlyOnceWith(
     { mode: "live" },
     expect.objectContaining({
-      branded: { expectedAmount: quote.amountCents, offer: selected },
+      review: reviewFor(quote.amountCents),
+      branded: selected,
     }),
   );
   expect(mocks.fetch).not.toHaveBeenCalled();
@@ -366,7 +436,7 @@ it.each(["offers", "monthlyOffers"] as const)(
     const pay = () =>
       request(() =>
         handlers.startCheckout_createServerFn_handler({
-          data: { ...data, quotedAmount: quoted.amountCents, quotedOffer: quoted.offerKey },
+          data: { ...data, review: reviewFor(quoted.amountCents), quotedOffer: quoted.offerKey },
         }),
       );
     function configure(states?: string[]) {
@@ -401,7 +471,8 @@ it.each(["offers", "monthlyOffers"] as const)(
     expect(mocks.begin).toHaveBeenCalledExactlyOnceWith(
       { mode: "live" },
       expect.objectContaining({
-        branded: { expectedAmount: quoted.amountCents, offer: selected },
+        review: reviewFor(quoted.amountCents),
+        branded: selected,
       }),
     );
   },
@@ -452,7 +523,7 @@ it("quotes either monthly variant from the same assessment path and enforces its
           data: {
             ...data,
             offerId: secondId,
-            quotedAmount: 34900,
+            review: reviewFor(34900),
             quotedOffer: quotes[0].offerKey,
           },
         }),
@@ -474,7 +545,7 @@ it("quotes either monthly variant from the same assessment path and enforces its
           data: {
             ...data,
             offerId: secondId,
-            quotedAmount: 35900,
+            review: reviewFor(35900),
             quotedOffer: quotes[1].offerKey,
           },
         }),
@@ -484,17 +555,20 @@ it("quotes either monthly variant from the same assessment path and enforces its
   expect(mocks.begin).not.toHaveBeenCalled();
   const accepted = await request(() =>
     handlers.startCheckout_createServerFn_handler({
-      data: { ...data, offerId: secondId, quotedAmount: 35900, quotedOffer: quotes[1].offerKey },
+      data: {
+        ...data,
+        offerId: secondId,
+        review: reviewFor(35900),
+        quotedOffer: quotes[1].offerKey,
+      },
     }),
   );
   expect(accepted.result).toEqual({ url: "https://checkout.stripe.com/example" });
   expect(mocks.begin).toHaveBeenLastCalledWith(
     { mode: "test" },
     expect.objectContaining({
-      branded: {
-        expectedAmount: 35900,
-        offer: brandedProviderOffer.parse({ ...second, offerId: secondId }),
-      },
+      review: reviewFor(35900),
+      branded: brandedProviderOffer.parse({ ...second, offerId: secondId }),
     }),
   );
 });
@@ -506,7 +580,7 @@ it("requires a fresh confirmation when a same-price offer changes before payment
     med: "sema",
     plan: "1",
     email,
-    quotedAmount: 34900,
+    review: reviewFor(34900),
     quotedOffer: checkoutOfferKey(original),
   };
   for (const changed of [
@@ -878,7 +952,7 @@ it.each(["branded", "sema"] as const)(
               email,
               offerId,
               quotedOffer: checkoutOfferKey(terms),
-              quotedAmount: 29900,
+              review: reviewFor(29900),
               states: ["KS"],
             },
           }),
@@ -886,7 +960,7 @@ it.each(["branded", "sema"] as const)(
       : await start();
     expect(checkout.result).toEqual({ url: "https://checkout.stripe.com/example" });
     const reservation = mocks.begin.mock.calls[0][1];
-    const snapshot = reservation.branded?.offer ?? reservation.legacyOffer;
+    const snapshot = reservation.branded ?? reservation.legacyOffer;
     mocks.getPayment.mockResolvedValue({
       ...payment,
       medication: med,

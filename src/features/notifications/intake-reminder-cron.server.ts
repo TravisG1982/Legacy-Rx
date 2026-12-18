@@ -1,20 +1,10 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { cronAuthorized } from "@/lib/cron.server";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 
 const noStore = { "Cache-Control": "no-store" };
 
-function digest(value: string) {
-  return createHash("sha256").update(value).digest();
-}
-
 export async function queueIntakeReminders(request: Request) {
-  const secret = process.env.CRON_SECRET;
-  const authorization = request.headers.get("authorization");
-  if (
-    !secret ||
-    !authorization ||
-    !timingSafeEqual(digest(authorization), digest(`Bearer ${secret}`))
-  ) {
+  if (!cronAuthorized(request)) {
     return Response.json({ error: "Unauthorized" }, { status: 401, headers: noStore });
   }
 

@@ -1,7 +1,9 @@
 import { Link, getRouteApi } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useRef, useState } from "react";
-import { FunnelLoading, FunnelShell } from "@/components/layout/FunnelShell";
+import { FunnelShell } from "@/components/layout/FunnelShell";
+import { LoadingState } from "@/components/PageLoading";
+import { Skeleton } from "@/components/ui/skeleton";
 import { readFunnel } from "@/features/assessment/funnel-store";
 import { useSessionUserId } from "@/features/auth/use-session-user-id";
 import type { Plan } from "@/features/catalog/legacyrx-data";
@@ -10,13 +12,21 @@ import { orderMoney } from "@/features/orders/order-progress";
 import { getCheckoutQuote, startCheckout } from "./checkout.functions";
 import { checkoutAssessmentRequired, checkoutStateUnavailable } from "./checkout-offer";
 import { useCheckoutRedirect } from "./use-checkout-redirect";
+import { PaymentReview } from "./PaymentReview";
+import type { CheckoutReview } from "./refund-policy";
 
 const route = getRouteApi("/checkout/$med");
 
 export function CheckoutPending() {
   return (
     <FunnelShell pct={90} wide title="Pay for your order">
-      <FunnelLoading label="Loading checkout" />
+      <LoadingState label="Loading checkout" className="space-y-5 pt-2">
+        <Skeleton className="h-5 w-2/3 max-w-96" />
+        <Skeleton className="h-5 w-4/5" />
+        <Skeleton className="h-[38rem] rounded-xl md:h-[24rem]" />
+        <Skeleton className="h-5 w-1/2" />
+        <Skeleton className="h-14 w-full max-w-72 rounded-full" />
+      </LoadingState>
     </FunnelShell>
   );
 }
@@ -91,7 +101,7 @@ function PaymentForm({
     };
   }, [email, getQuote, med, plan, offerId]);
 
-  async function pay() {
+  async function pay(review: CheckoutReview) {
     // A second click while the first is in flight must not start a second payment.
     if (clicked.current || !email || !quote) return;
     clicked.current = true;
@@ -104,7 +114,7 @@ function PaymentForm({
           plan,
           email,
           offerId,
-          quotedAmount: quote.amountCents,
+          review,
           quotedOffer: quote.offerKey,
         },
       });
@@ -125,36 +135,36 @@ function PaymentForm({
             ? "Loading checkout amount…"
             : ""}
       </p>
-      {needsAssessment ? (
+      {guest && (
+        <p className="mb-4 text-sm">
+          Already have an account?{" "}
+          <a
+            className="underline"
+            href={`/auth?next=${encodeURIComponent(`/checkout/${med}${offerId ? `?offer=${offerId}` : ""}`)}`}
+          >
+            Sign in
+          </a>
+        </p>
+      )}
+      {needsAssessment && (
         <p className="qsub" role="alert">
           Complete the assessment first.{" "}
           <Link to="/qualify" search={{ med, offer: offerId }}>
             Start assessment
           </Link>
         </p>
-      ) : (
-        <button
-          type="button"
-          className="btn btn-primary w-full max-w-64"
-          disabled={busy || !quote}
-          onClick={() => void pay()}
-        >
-          {busy ? "Opening secure payment…" : "Continue to payment"}
-        </button>
+      )}
+      {!needsAssessment && (quote || !error) && (
+        <PaymentReview
+          key={`${quote?.offerKey}:${quote?.amountCents}`}
+          amountCents={quote?.amountCents}
+          busy={busy}
+          onConfirm={pay}
+        />
       )}
       {error && !needsAssessment && (
         <p className="qsub" role="alert" style={{ marginTop: 12 }}>
           {error}
-        </p>
-      )}
-      {guest && (
-        <p className="mt-4 text-sm">
-          Already have an account?{" "}
-          <a
-            href={`/auth?next=${encodeURIComponent(`/checkout/${med}${offerId ? `?offer=${offerId}` : ""}`)}`}
-          >
-            Sign in
-          </a>
         </p>
       )}
     </FunnelShell>

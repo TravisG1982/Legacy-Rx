@@ -15,6 +15,8 @@ import {
   type ProviderOffer,
 } from "./beluga-checkout.server";
 import { checkoutAssessmentRequired } from "./checkout-offer";
+import { checkoutReview, type CheckoutReview } from "./refund-policy";
+import { hasCurrentRefundPolicy, recordRefundPolicy } from "./refund-policy.server";
 
 export const CHECKOUT_FLOW = "legacyrx_order_checkout";
 // Stripe can prune v1 keys after 24h. Leave a margin for clock skew and request time.
@@ -26,7 +28,7 @@ export async function loadStripeOrderPayment(orderId: string, mode: StripeMode, 
   const query = supabaseAdmin
     .from("stripe_order_checkout")
     .select(
-      "order_id,result_url,stripe_account_id,checkout_key,amount_cents,payment_status,refund_requested_at,refund_id,refund_status,checkout_offer,orders!inner(order_number,created_at,user_id,email,medication,plan_id,stripe_session_id,stripe_payment_intent_id)",
+      "order_id,result_url,stripe_account_id,checkout_key,amount_cents,payment_status,refund_requested_at,refund_id,refund_status,checkout_offer,refund_policy_version,refund_policy_accepted_at,consultation_fee_cents,orders!inner(order_number,created_at,user_id,email,medication,plan_id,stripe_session_id,stripe_payment_intent_id)",
     )
     .eq("order_id", orderId)
     .eq("payment_mode", mode);
@@ -49,20 +51,18 @@ export async function loadStripeCheckoutProgress(orderId: string, mode: StripeMo
     .eq("id", orderId)
     .eq("environment", `stripe_${mode}`)
     .single();
-  const cancellation =
-    mode === "test"
-      ? supabaseAdmin
-          .from("sandbox_beluga_cancellations")
-          .select("order_id")
-          .eq("order_id", orderId)
-          .maybeSingle()
-      : null;
-  const [{ data, error }, sandboxCancellation] = await Promise.all([progress, cancellation]);
-  if (error || !data?.payment_status || sandboxCancellation?.error)
+  const cancellation = supabaseAdmin
+    .from("beluga_order_cancellations")
+    .select("order_id")
+    .eq("order_id", orderId)
+    .neq("outcome", "resolved")
+    .maybeSingle();
+  const [{ data, error }, orderCancellation] = await Promise.all([progress, cancellation]);
+  if (error || !data?.payment_status || orderCancellation?.error)
     throw new Error("Order status is unavailable.");
   return {
     ...data,
-    cancellation_requested: data.cancellation_requested || Boolean(sandboxCancellation?.data),
+    cancellation_requested: data.cancellation_requested || Boolean(orderCancellation?.data),
   };
 }
 
@@ -112,12 +112,12 @@ export async function startStripeOrderCheckout(
     med: CheckoutMed;
     plan: string;
     resultPath: string;
-    quotedAmount?: number;
-    branded?: { expectedAmount: number; offer: BrandedProviderOffer };
+    review: CheckoutReview;
+    branded?: BrandedProviderOffer;
     legacyOffer?: ProviderOffer;
   },
 ) {
-  const { email, med, plan } = input;
+  const { email, med, plan, review } = input;
   const checkoutKey = await assessmentCheckoutKey(med, email);
   const result = new URL(input.resultPath, account.origin);
   if (result.origin !== account.origin) throw new Error("Invalid checkout result URL.");
@@ -134,6 +134,7 @@ export async function startStripeOrderCheckout(
   const { branded, legacyOffer } = input;
   function reserveLegacy() {
     const { amountCents, productName } = legacyCheckoutPrice(med, plan);
+    if (amountCents !== review.quotedAmount) throw new CheckoutQuoteChanged();
     const legacyReservation = {
       ...reservation,
       p_plan: plan,
@@ -151,25 +152,22 @@ export async function startStripeOrderCheckout(
   const { data: orderId, error } = branded
     ? await supabaseAdmin.rpc("reserve_branded_stripe_checkout", {
         ...reservation,
-        p_price_id: branded.offer.priceId,
-        p_expected_amount_cents: branded.expectedAmount,
-        p_offer: branded.offer,
+        p_price_id: branded.priceId,
+        p_expected_amount_cents: review.quotedAmount,
+        p_offer: branded,
       })
     : await reserveLegacy();
   if (error?.code === "40001") throw new CheckoutQuoteChanged();
   if (error || !orderId) throw new Error("Could not reserve the checkout order.");
   const payment = await loadStripeOrderPayment(orderId, account.mode, input.userId ?? undefined);
   const saved = brandedProviderOffer.safeParse(payment.checkout_offer);
-  const expectedAmount = branded?.expectedAmount ?? input.quotedAmount;
-  if (expectedAmount !== undefined && payment.amount_cents !== expectedAmount)
-    throw new CheckoutQuoteChanged();
   if (branded) {
-    if (!saved.success || checkoutOfferKey(saved.data) !== checkoutOfferKey(branded.offer))
+    if (!saved.success || checkoutOfferKey(saved.data) !== checkoutOfferKey(branded))
       throw new CheckoutQuoteChanged();
   } else if (saved.success) {
     throw new CheckoutQuoteChanged();
   }
-  return openStripeOrderCheckout(account, payment, email);
+  return openStripeOrderCheckout(account, payment, email, review);
 }
 
 export async function readBrandedCheckoutQuote(input: {
@@ -252,12 +250,21 @@ export async function openStripeOrderCheckout(
   account: StripePaymentAccount,
   payment: StripeOrderPayment,
   viewerEmail?: string,
+  review?: CheckoutReview,
 ) {
   if (account.accountId !== payment.stripe_account_id)
     throw new Error("Stripe account does not match the order.");
   const result = new URL(payment.result_url);
   result.searchParams.set("order", payment.order_id);
   if (payment.payment_status !== "pending") return result.href;
+
+  const needsReview = !hasCurrentRefundPolicy(payment);
+  if (needsReview && !review) throw new CheckoutQuoteChanged();
+  if (
+    review &&
+    (!checkoutReview.safeParse(review).success || review.quotedAmount !== payment.amount_cents)
+  )
+    throw new CheckoutQuoteChanged();
 
   const { stripe } = account;
   let session: Stripe.Checkout.Session;
@@ -268,6 +275,7 @@ export async function openStripeOrderCheckout(
       throw new Error("The first checkout attempt must be reconciled before retrying.");
     }
     await checkReservedOffer(account.mode, payment, viewerEmail);
+    if (needsReview) await recordRefundPolicy(account, payment);
     const cancel = new URL(result);
     cancel.searchParams.set("cancelled", "true");
     session = await stripe.checkout.sessions.create(
@@ -301,7 +309,11 @@ export async function openStripeOrderCheckout(
   ) {
     throw new Error("Stripe session does not match the order.");
   }
-  if (!payment.stripe_session_id) {
+  if (payment.stripe_session_id) {
+    // A pre-policy session might have been paid before its webhook reached us.
+    if (needsReview && session.status === "open" && session.url)
+      await recordRefundPolicy(account, payment);
+  } else {
     const { error } = await supabaseAdmin.rpc("bind_stripe_order_session", {
       p_order_id: payment.order_id,
       p_account_id: account.accountId,

@@ -16,197 +16,98 @@ const closeInput = orderInput.extend({
 
 const cancelInput = orderInput.extend({ confirmed: z.literal(true) });
 
-export const getAdminSandboxRefund = createServerFn({ method: "POST" })
+export const getAdminOrderRefund = createServerFn({ method: "POST" })
   .validator((input: z.input<typeof orderInput>) => input)
   .handler(async ({ data }) => {
-    const { setResponseHeader } = await import("@tanstack/react-start/server");
-    const { requireAdminAccess, validateAdminInput, auditAdminAction } =
-      await import("@/features/admin/admin-access.server");
-    const { stripeWebhookConnection } = await import("@/features/checkout/stripe-checkout-config.server");
-    const { loadAdminSandboxRefundPayment } = await import("@/features/checkout/stripe-order-refunds.server");
+    const { withRefundAccess } = await import("./admin-refund-access.server");
+    const { loadAdminRefundPayment } =
+      await import("@/features/checkout/stripe-order-refunds.server");
     const { belugaApiConfigured } = await import("@/integrations/beluga/beluga-api.server");
-    setResponseHeader("Cache-Control", "no-store");
-    const { userId } = await requireAdminAccess(
-      "manage_order_refunds",
-      "view_sandbox_refund",
-      "order",
-    );
-    const { orderId } = await validateAdminInput(
-      userId,
-      "view_sandbox_refund",
-      "order",
+    return withRefundAccess(
+      "view_order_refund",
       data,
       orderInput.parse,
+      async (account, { orderId }) => {
+        const payment = await loadAdminRefundPayment(orderId, account.accountId, account.mode);
+        const cancellation =
+          payment.cancellation === "ready" && !belugaApiConfigured(account.mode)
+            ? "unavailable"
+            : payment.cancellation;
+        return { ...payment, cancellation, mode: account.mode };
+      },
     );
-    const connection = stripeWebhookConnection();
-    if (connection?.mode !== "test") throw new Error("Stripe Sandbox is unavailable.");
-    const payment = await loadAdminSandboxRefundPayment(
-      orderId,
-      await connection.accountId(),
-    ).catch(() => null);
-    await auditAdminAction(
-      userId,
-      "view_sandbox_refund",
-      "order",
-      orderId,
-      payment ? "success" : "failure",
-    );
-    if (!payment) throw new Error("Stripe Sandbox payment unavailable.");
-    const cancellation =
-      payment.cancellation === "ready" && !belugaApiConfigured("test")
-        ? "unavailable"
-        : payment.cancellation;
-    return { ...payment, cancellation };
   });
 
-export const cancelAdminSandboxOrder = createServerFn({ method: "POST" })
+export const cancelAdminOrder = createServerFn({ method: "POST" })
   .validator((input: z.input<typeof cancelInput>) => input)
   .handler(async ({ data }) => {
-    const { setResponseHeader } = await import("@tanstack/react-start/server");
-    const { requireAdminAccess, validateAdminInput, auditAdminAction } =
-      await import("@/features/admin/admin-access.server");
-    const { stripeWebhookConnection } = await import("@/features/checkout/stripe-checkout-config.server");
-    const { cancelSandboxOrder } = await import("@/features/checkout/sandbox-order-cancellation.server");
-    setResponseHeader("Cache-Control", "no-store");
-    const action = "cancel_sandbox_order";
-    const actor = await requireAdminAccess("manage_order_refunds", action, "order");
-    const { orderId } = await validateAdminInput(
-      actor.userId,
-      action,
-      "order",
+    const { withRefundAccess } = await import("./admin-refund-access.server");
+    const { cancelOrderVisit } = await import("@/features/checkout/order-cancellation.server");
+    return withRefundAccess(
+      "cancel_order",
       data,
       cancelInput.parse,
+      (account, { orderId }, actorId) => cancelOrderVisit(account, { orderId, actorId }),
     );
-    try {
-      const connection = stripeWebhookConnection();
-      if (connection?.mode !== "test") throw new Error("Stripe Sandbox is unavailable.");
-      return await cancelSandboxOrder(
-        {
-          stripe: connection.stripe,
-          mode: connection.mode,
-          accountId: await connection.accountId(),
-        },
-        { orderId, actorId: actor.userId },
-      );
-    } catch {
-      await auditAdminAction(actor.userId, action, "order", orderId, "failure");
-      throw new Error(
-        "Could not verify the cancellation or refund. Reload the Sandbox payment details.",
-      );
-    }
   });
 
 export const resumeAdminSandboxFullRefund = createServerFn({ method: "POST" })
   .validator((input: z.input<typeof orderInput>) => input)
   .handler(async ({ data }) => {
-    const { setResponseHeader } = await import("@tanstack/react-start/server");
-    const { requireAdminAccess, validateAdminInput, auditAdminAction } =
-      await import("@/features/admin/admin-access.server");
-    const { stripeWebhookConnection } =
-      await import("@/features/checkout/stripe-checkout-config.server");
-    const { loadAdminSandboxRefundPayment, refundStripeOrder } =
+    const { withRefundAccess } = await import("./admin-refund-access.server");
+    const { loadAdminRefundPayment, refundStripeOrder } =
       await import("@/features/checkout/stripe-order-refunds.server");
-    setResponseHeader("Cache-Control", "no-store");
-    const action = "resume_sandbox_full_refund";
-    const { userId } = await requireAdminAccess("manage_order_refunds", action, "order");
-    const { orderId } = await validateAdminInput(userId, action, "order", data, orderInput.parse);
-    try {
-      const connection = stripeWebhookConnection();
-      if (connection?.mode !== "test") throw new Error("Stripe Sandbox is unavailable.");
-      const accountId = await connection.accountId();
-      const payment = await loadAdminSandboxRefundPayment(orderId, accountId);
-      if (!payment.canResumeEarlierFullRefund) throw new Error("No prior full refund is pending.");
-      const status = await refundStripeOrder(
-        { stripe: connection.stripe, mode: connection.mode, accountId },
-        orderId,
-      );
-      await auditAdminAction(
-        userId,
-        action,
-        "order",
-        orderId,
-        status === "failed" ? "failure" : "success",
-      );
-      return status;
-    } catch {
-      await auditAdminAction(userId, action, "order", orderId, "failure");
-      throw new Error("Could not verify the previous refund. Check the Stripe Sandbox Dashboard.");
-    }
+    return withRefundAccess(
+      "resume_sandbox_full_refund",
+      data,
+      orderInput.parse,
+      async (account, { orderId }) => {
+        if (account.mode !== "test") throw new Error("Legacy recovery is Sandbox only.");
+        const payment = await loadAdminRefundPayment(orderId, account.accountId, account.mode);
+        if (!payment.canResumeEarlierFullRefund)
+          throw new Error("No prior full refund is pending.");
+        return refundStripeOrder(account, orderId);
+      },
+    );
   });
 
-export const closeAdminSandboxRefund = createServerFn({ method: "POST" })
+export const closeAdminOrderRefund = createServerFn({ method: "POST" })
   .validator((input: z.input<typeof closeInput>) => input)
   .handler(async ({ data }) => {
-    const { setResponseHeader } = await import("@tanstack/react-start/server");
-    const { requireAdminAccess, validateAdminInput, auditAdminAction } =
-      await import("@/features/admin/admin-access.server");
-    const { stripeWebhookConnection } = await import("@/features/checkout/stripe-checkout-config.server");
-    const { closeReviewedSandboxRefund } = await import("@/features/checkout/stripe-order-refunds.server");
-    setResponseHeader("Cache-Control", "no-store");
-    const action = "close_sandbox_refund_request";
-    const { userId } = await requireAdminAccess("manage_order_refunds", action, "order");
-    const { orderId, requestId } = await validateAdminInput(
-      userId,
-      action,
-      "order",
+    const { withRefundAccess } = await import("./admin-refund-access.server");
+    const { closeReviewedRefund } = await import("@/features/checkout/stripe-order-refunds.server");
+    return withRefundAccess(
+      "close_order_refund_request",
       data,
       closeInput.parse,
+      (account, { orderId, requestId }, actorId) =>
+        closeReviewedRefund(account, { actorId, orderId, requestId }),
     );
-    try {
-      const connection = stripeWebhookConnection();
-      if (connection?.mode !== "test") throw new Error("Stripe Sandbox is unavailable.");
-      return await closeReviewedSandboxRefund(
-        {
-          stripe: connection.stripe,
-          mode: connection.mode,
-          accountId: await connection.accountId(),
-        },
-        { actorId: userId, orderId, requestId },
-      );
-    } catch {
-      await auditAdminAction(userId, action, "order", orderId, "failure");
-      throw new Error(
-        "Could not reconcile the refund. Refresh the refund details and review it in Stripe.",
-      );
-    }
   });
 
-export const submitAdminSandboxRefund = createServerFn({ method: "POST" })
+export const submitAdminOrderRefund = createServerFn({ method: "POST" })
   .validator((input: z.input<typeof refundInput>) => input)
   .handler(async ({ data }) => {
-    const { setResponseHeader } = await import("@tanstack/react-start/server");
-    const { requireAdminAccess, validateAdminInput, auditAdminAction } =
-      await import("@/features/admin/admin-access.server");
-    const { stripeWebhookConnection } = await import("@/features/checkout/stripe-checkout-config.server");
-    const { refundSandboxOrder } = await import("@/features/checkout/stripe-order-refunds.server");
-    setResponseHeader("Cache-Control", "no-store");
-    const { userId } = await requireAdminAccess(
-      "manage_order_refunds",
-      "request_sandbox_refund",
-      "order",
-    );
-    const input = await validateAdminInput(
-      userId,
-      "request_sandbox_refund",
-      "order",
+    const { withRefundAccess } = await import("./admin-refund-access.server");
+    const { refundOrderManually } = await import("@/features/checkout/stripe-order-refunds.server");
+    return withRefundAccess(
+      "request_order_refund",
       data,
       refundInput.parse,
+      (account, input, actorId) => refundOrderManually(account, { ...input, actorId }),
     );
-    try {
-      const connection = stripeWebhookConnection();
-      if (connection?.mode !== "test") throw new Error("Stripe Sandbox is unavailable.");
-      return await refundSandboxOrder(
-        {
-          stripe: connection.stripe,
-          mode: connection.mode,
-          accountId: await connection.accountId(),
-        },
-        { ...input, actorId: userId },
-      );
-    } catch {
-      await auditAdminAction(userId, "submit_sandbox_refund", "order", input.orderId, "failure");
-      throw new Error(
-        "Refund status could not be confirmed. Reload the refund panel to check or resume the request.",
-      );
-    }
+  });
+
+export const releaseAdminAuthorization = createServerFn({ method: "POST" })
+  .validator((input: z.input<typeof cancelInput>) => input)
+  .handler(async ({ data }) => {
+    const { withRefundAccess } = await import("./admin-refund-access.server");
+    const { reconcileAuthorization } =
+      await import("@/features/checkout/stripe-authorization.server");
+    return withRefundAccess(
+      "release_authorization",
+      data,
+      cancelInput.parse,
+      (account, { orderId }, actorId) => reconcileAuthorization(account, orderId, actorId),
+    );
   });

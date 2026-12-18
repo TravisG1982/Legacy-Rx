@@ -3,6 +3,8 @@ import { orderMoney, type OrderProgressData } from "@/features/orders/order-prog
 const paymentLabels: Record<string, string> = {
   pending: "Awaiting payment",
   expired: "Checkout expired",
+  authorized: "Authorized · not charged",
+  released: "Authorization released",
   paid: "Paid",
   refunded: "Fully refunded",
 };
