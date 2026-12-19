@@ -125,7 +125,7 @@ it("keeps the source-specific quantities, days and device names", () => {
 });
 
 it.each([null, "test", "live"] as const)(
-  "publishes one strength per form even if Stripe mode is %s and checkout is off",
+  "publishes the full catalog even if Stripe mode is %s and checkout is off",
   async (mode) => {
     vi.stubEnv("STRIPE_SECRET_KEY", mode ? "sk_" + mode + "_synthetic" : "");
     vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_synthetic");
@@ -133,7 +133,8 @@ it.each([null, "test", "live"] as const)(
     vi.stubEnv("BELUGA_WEBHOOK_ENABLED", "false");
     expect(stripeCheckoutMode()).toBe(mode);
     const plans = await readMonthlyListings();
-    expect(plans.flatMap((p) => p.rates.map((r) => r.strength))).toEqual([
+    expect(plans.flatMap((p) => p.rates)).toHaveLength(22);
+    expect(plans.flatMap((p) => p.rates.filter((r) => r.starting).map((r) => r.strength))).toEqual([
       "0.25 mg",
       "1.5 mg",
       "2.5 mg",

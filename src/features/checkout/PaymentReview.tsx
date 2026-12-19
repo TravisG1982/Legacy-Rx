@@ -8,11 +8,13 @@ export function PaymentReview({
   busy,
   onConfirm,
   label = "Continue to payment",
+  startingDose = false,
 }: {
   amountCents?: number;
   busy: boolean;
   onConfirm: (review: CheckoutReview) => void;
   label?: string;
+  startingDose?: boolean;
 }) {
   const [accepted, setAccepted] = useState(false);
   const disabled = busy || amountCents === undefined;
@@ -20,9 +22,18 @@ export function PaymentReview({
   return (
     <div className="space-y-4 text-[0.925rem] leading-normal text-ink">
       <p className="mb-0">
-        Your total includes a <strong>{consultationFee} consultation fee</strong>. You’ll be charged
-        when you complete checkout. There are no additional mandatory fees.
+        {startingDose
+          ? "You’ll pay the starting-dose price when you complete checkout."
+          : "You’ll be charged when you complete checkout."}{" "}
+        Your total includes a <strong>{consultationFee} consultation fee</strong>. There are no
+        additional mandatory fees at checkout.
       </p>
+      {startingDose && (
+        <p className="mb-0">
+          A licensed clinician determines your final medication and dose after consultation. Your
+          final price may change based on what is prescribed.
+        </p>
+      )}
       <details open className="group rounded-xl border border-(--line) bg-cream-card">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-4 py-3.5 font-semibold text-burgundy focus-visible:outline-2 [&::-webkit-details-marker]:hidden">
           Cancellation and refund policy
