@@ -1,6 +1,6 @@
 import {
-  availableRate,
   coversState,
+  hasStartingRate,
   isPlanId,
   type PlanId,
   type PlanListing,
@@ -50,7 +50,7 @@ export function savedPreference() {
 }
 
 export function availabilityMessage(listing: PlanListing | undefined, state: string) {
-  if (!listing?.rates.some((rate) => availableRate(rate)))
+  if (!hasStartingRate(listing))
     return "This plan is currently unavailable. Choose another option to check its availability.";
   if (!state) return "Select your state to check prescribing and shipping coverage.";
   if (!coversState(listing, state))

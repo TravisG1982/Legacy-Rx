@@ -5,11 +5,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { monthlyListings } from "@/features/catalog/monthly-plans.server";
 import { refundPolicyVersion } from "./refund-policy";
 import { brandedProviderOffer } from "./beluga-checkout.server";
-import {
-  initialOffers,
-  tphMonthlyOffer,
-  tphMonthlyPriceIds,
-} from "@/features/catalog/tph-monthly.server";
+import { initialOffers, tphMonthlyOffer } from "@/features/catalog/tph-monthly.server";
 import { belugaStateCodes } from "@/features/catalog/beluga-states";
 import { buildBelugaIntake } from "@/integrations/beluga/beluga-api.server";
 import { requiresSyncVisit } from "@/integrations/beluga/beluga-booking.server";
@@ -1475,17 +1471,12 @@ it("maps every seeded monthly price to a distinct TPH Favorite and reserves the 
     amount_cents: number;
   }>("select id, product, strength, amount_cents from branded_monthly_prices order by id");
   expect(rows).toHaveLength(22);
-  const active = monthlyListings(rows);
-  expect(active.map((plan) => plan.rates.map((r) => [r.strength, r.amountCents]))).toEqual([
-    [["0.25 mg", 34900]],
-    [["1.5 mg", 29900]],
-    [["2.5 mg", 44900]],
-    [["0.8 mg", 29900]],
-  ]);
-  const listings = monthlyListings(
-    rows,
-    tphMonthlyPriceIds.map((id) => tphMonthlyOffer(id)!),
-  );
+  const listings = monthlyListings(rows);
+  expect(
+    listings.map((plan) =>
+      plan.rates.filter((r) => r.starting).map((r) => [r.strength, r.amountCents]),
+    ),
+  ).toEqual([[["0.25 mg", 34900]], [["1.5 mg", 29900]], [["2.5 mg", 44900]], [["0.8 mg", 29900]]]);
   expect(listings.map((plan) => [plan.id, plan.rates.length])).toEqual([
     ["wegovy-injection", 6],
     ["wegovy-tablet", 4],
@@ -1698,7 +1689,7 @@ it("audits owner price changes, rejects stale quotes and preserves an existing a
   const updated = await db.query<{ id: string; amount_cents: number }>(
     "select id, amount_cents from branded_monthly_prices",
   );
-  expect(monthlyListings(updated.rows)[0].rates.map((r) => r.amountCents)).toEqual([35900]);
+  expect(monthlyListings(updated.rows)[0].rates.find((r) => r.starting)?.amountCents).toBe(35900);
   expect(updated.rows.find((row) => row.id === "wegovy-injection-0.5")?.amount_cents).toBe(34900);
   await update(owner, 0, 35900);
   await expect(update(owner, 0, 36900)).rejects.toThrow(/Price changed/);

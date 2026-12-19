@@ -2,11 +2,26 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { PaymentReview } from "./PaymentReview";
 
-function render(amountCents?: number, busy = false, label?: string) {
+function render(amountCents?: number, busy = false, label?: string, startingDose = false) {
   return renderToStaticMarkup(
-    <PaymentReview amountCents={amountCents} busy={busy} label={label} onConfirm={vi.fn()} />,
+    <PaymentReview
+      amountCents={amountCents}
+      busy={busy}
+      label={label}
+      startingDose={startingDose}
+      onConfirm={vi.fn()}
+    />,
   );
 }
+
+it("explains the upfront price and the clinician’s decision before the payment action", () => {
+  const disclosure = render(34900, false, undefined, true).split("<details")[0];
+  expect(disclosure).toContain("starting-dose price when you complete checkout");
+  expect(disclosure).toContain("$49 consultation fee");
+  expect(disclosure).toContain("clinician determines your final medication and dose");
+  expect(disclosure).toContain("final price may change");
+  expect(render(34900, false, "Resume checkout")).not.toContain("starting-dose price");
+});
 
 it.each(["Continue to payment", "Resume checkout"])(
   "discloses the fee outside the expanded policy and requires an unchecked opt-in for %s",

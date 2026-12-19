@@ -67,6 +67,7 @@
   color: #645295;
 }
 .monthly-price {
+  --monthly-price-row-height: 2rem;
   flex: 1;
   min-height: calc(4rem + 2px);
 }
@@ -81,7 +82,7 @@
   color: var(--ink);
   font-size: 0.91rem;
   font-variant-numeric: tabular-nums;
-  line-height: 2rem;
+  line-height: var(--monthly-price-row-height);
 }
 .monthly-label {
   font-size: 0.78rem;
@@ -91,6 +92,27 @@
 }
 .monthly-rates dd {
   font-weight: 600;
+}
+.monthly-rates .monthly-placeholder-row {
+  align-items: center;
+  min-block-size: var(--monthly-price-row-height);
+}
+.monthly-rates .monthly-starting-rate {
+  padding-inline: 6px;
+  border-radius: 6px;
+  background: var(--cream-warm);
+  color: var(--burgundy-deep);
+}
+.monthly-starting-rate dt {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 6px;
+}
+.monthly-starting-rate span {
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.1rem;
 }
 .monthly-inclusions {
   display: flex;

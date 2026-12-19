@@ -164,6 +164,7 @@ function PaymentForm({
           amountCents={quote?.amountCents}
           busy={busy}
           onConfirm={pay}
+          startingDose
         />
       )}
       {error && !needsAssessment && (

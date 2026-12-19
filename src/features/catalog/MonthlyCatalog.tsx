@@ -5,6 +5,7 @@ import { formatMonthlyPrice } from "./branded-pricing";
 import {
   availableRate,
   doseDisclosure,
+  hasStartingRate,
   monthlyPlans,
   planContents,
   type MonthlyRate,
@@ -13,30 +14,64 @@ import { PlanIllustration } from "./PlanIllustration";
 import { useMonthlyPlans } from "./use-monthly-plans";
 import "./monthly-catalog.css";
 
+const catalogPriceRows = 6;
+
+function MonthlyRatesSkeleton({ rows }: { rows: number }) {
+  return (
+    <div role="status" aria-label="Loading monthly prices" className="monthly-rates">
+      {Array.from({ length: rows }, (_, index) => (
+        <div
+          key={index}
+          aria-hidden="true"
+          className={
+            index === 0
+              ? "monthly-placeholder-row monthly-starting-rate"
+              : "monthly-placeholder-row"
+          }
+        >
+          <div className="flex items-center gap-1.5">
+            <Skeleton className="h-3 w-11" />
+            {index === 0 && <Skeleton className="h-3 w-16" />}
+          </div>
+          <Skeleton className="h-3 w-9" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function MonthlyRates({
   rates,
   state,
   loading,
+  minimumRows = 1,
 }: {
   rates?: MonthlyRate[];
   state?: string;
   loading: boolean;
+  minimumRows?: number;
 }) {
   return (
-    <div className="monthly-price">
+    <div
+      className="monthly-price"
+      style={{ minBlockSize: `calc(${minimumRows + 1} * var(--monthly-price-row-height) + 1px)` }}
+    >
       <div className="monthly-label">
         <span>Strength</span>
         <span>Per month</span>
       </div>
       {loading ? (
-        <div role="status" aria-label="Loading monthly prices">
-          <Skeleton className="my-1.5 h-5" />
-        </div>
+        <MonthlyRatesSkeleton rows={minimumRows} />
       ) : rates?.length ? (
         <dl className="monthly-rates">
           {rates.map((rate) => (
-            <div key={rate.strength}>
-              <dt>{rate.strength}</dt>
+            <div
+              key={rate.strength}
+              className={rate.starting ? "monthly-starting-rate" : undefined}
+            >
+              <dt>
+                {rate.strength} {rate.starting && <span>Starting dose</span>}
+              </dt>
               <dd>
                 {availableRate(rate, state) ? formatMonthlyPrice(rate.amountCents) : "Unavailable"}
               </dd>
@@ -84,8 +119,8 @@ export function MonthlyCatalog({ page = false }: { page?: boolean }) {
         </header>
         <div className="monthly-grid" aria-busy={checking}>
           {monthlyPlans.map((plan) => {
-            const rates = listings?.find((item) => item.id === plan.id)?.rates;
-            const available = rates?.some((rate) => availableRate(rate));
+            const listing = listings?.find((item) => item.id === plan.id);
+            const available = hasStartingRate(listing);
             return (
               <article key={plan.id} className="monthly-card" data-plan={plan.id}>
                 <PlanIllustration plan={plan} />
@@ -93,7 +128,11 @@ export function MonthlyCatalog({ page = false }: { page?: boolean }) {
                   {plan.name} <span>{plan.form}</span>
                 </h3>
                 <p>{plan.description}</p>
-                <MonthlyRates rates={rates} loading={checking} />
+                <MonthlyRates
+                  rates={listing?.rates}
+                  loading={checking}
+                  minimumRows={catalogPriceRows}
+                />
                 {available ? (
                   <Link
                     className="btn btn-primary"

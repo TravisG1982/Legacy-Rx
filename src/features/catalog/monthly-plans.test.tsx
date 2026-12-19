@@ -8,7 +8,7 @@ import { monthlyPlansKey, currentListings } from "./use-monthly-plans";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { monthlyListings as buildListings } from "./monthly-plans.server";
-import { tphMonthlyPriceIds, tphMonthlyOffer } from "./tph-monthly.server";
+import { initialOffers, tphMonthlyPriceIds, tphMonthlyOffer } from "./tph-monthly.server";
 import { MonthlyCatalog, MonthlyRates, PlanContents } from "./MonthlyCatalog";
 import { formatMonthlyPrice } from "./branded-pricing";
 import { availableRate, isPlanId, monthlyPlans } from "./monthly-plans";
@@ -34,7 +34,7 @@ const rows = [
   { id: injection, amount_cents: 49900 },
 ];
 
-// Exercise the complete 22-strength renderer separately from the four enabled first orders.
+// Allow testing state restrictions narrower than the current catalog.
 function monthlyListings(prices: typeof rows, enabled?: ReadonlyMap<string, readonly string[]>) {
   return buildListings(
     prices,
@@ -80,7 +80,7 @@ it("uses only verified IDs and publishes neither unrelated products nor provider
   const visible = publicPlans.flatMap((plan) => plan.rates.filter((rate) => availableRate(rate)));
   expect(visible).toHaveLength(2);
   expect(visible.map((r) => r.amountCents)).toEqual([49900, 36227]);
-  expect(Object.keys(visible[0]).sort()).toEqual(["amountCents", "states", "strength"]);
+  expect(Object.keys(visible[0]).sort()).toEqual(["amountCents", "starting", "states", "strength"]);
   expect(JSON.stringify(publicPlans)).not.toMatch(
     /666 mg|medId|pharmacyId|offerId|patientPreference|version/,
   );
@@ -105,9 +105,15 @@ it("never substitutes other strengths, compounded or default prices for missing 
 });
 
 it("limits each strength to its enabled states even when the same form has wider coverage", () => {
+  const starting = "wegovy-tablet-1.5";
   const [disabled, plan] = monthlyListings(
-    [...rows, { id: "wegovy-tablet-9", amount_cents: 44900 }],
+    [
+      ...rows,
+      { id: starting, amount_cents: 29900 },
+      { id: "wegovy-tablet-9", amount_cents: 44900 },
+    ],
     new Map([
+      [starting, ["DC"]],
       [tablet, ["DC"]],
       ["wegovy-tablet-9", ["FL"]],
     ]),
@@ -115,6 +121,7 @@ it("limits each strength to its enabled states even when the same form has wider
   expect(availabilityMessage(disabled, "DC")).toContain("currently unavailable");
   expect(availabilityMessage(plan, "")).toContain("Select your state");
   expect(availabilityMessage(plan, "KS")).toContain("unavailable in your state");
+  expect(availabilityMessage(plan, "FL")).toContain("unavailable in your state");
   expect(availabilityMessage(plan, "DC")).toContain("covers your state");
   const markup = renderToStaticMarkup(
     <MonthlyRates rates={plan.rates} state="DC" loading={false} />,
@@ -128,11 +135,29 @@ it("limits each strength to its enabled states even when the same form has wider
   ).toBe(true);
 });
 
+it("renders all 22 public rates and marks only the four configured starting doses", () => {
+  const listings = buildListings(
+    tphMonthlyPriceIds.map((id, index) => ({ id, amount_cents: 50_000 + index * 100 })),
+  );
+  expect(listings.map(({ rates }) => rates.length)).toEqual([6, 4, 6, 6]);
+  for (const listing of listings) {
+    const initial = initialOffers.find((offer) => offer.product === listing.id)!;
+    const strength = initial.priceId.slice(listing.id.length + 1) + " mg";
+    expect(listing.rates.filter((rate) => rate.starting).map((rate) => rate.strength)).toEqual([
+      strength,
+    ]);
+    const markup = renderToStaticMarkup(<MonthlyRates rates={listing.rates} loading={false} />);
+    expect(markup.match(/<dd>/g)).toHaveLength(listing.rates.length);
+    expect(markup.match(/Starting dose/g)).toHaveLength(1);
+  }
+});
+
 it("shows a loading state without stale prices and discloses the included fee", () => {
   const markup = renderToStaticMarkup(
     <MonthlyRates rates={monthlyListings(rows)[1].rates} loading />,
   );
   expect(markup).toContain("Loading monthly prices");
+  expect(markup.match(/monthly-placeholder-row/g)).toHaveLength(1);
   expect(markup).not.toContain("$362.27");
   const contents = renderToStaticMarkup(<PlanContents />);
   for (const part of [
@@ -148,6 +173,21 @@ it("shows a loading state without stale prices and discloses the included fee", 
   expect(JSON.stringify([weightLossMeta("Weight Loss"), weightLossQuestions])).not.toMatch(
     /flat pricing|free consultation|charged.*shipped|168\.90/i,
   );
+});
+
+it("reserves the same catalog price space before and after loading", () => {
+  const rates = monthlyListings(rows)[1].rates;
+  const loading = renderToStaticMarkup(<MonthlyRates minimumRows={6} loading />);
+  const ready = renderToStaticMarkup(
+    <MonthlyRates minimumRows={6} rates={rates} loading={false} />,
+  );
+  expect(loading.match(/monthly-placeholder-row/g)).toHaveLength(6);
+  expect(loading.match(/monthly-starting-rate/g)).toHaveLength(1);
+  const rowHeight = "min-block-size:calc(7 * var(--monthly-price-row-height) + 1px)";
+  expect(loading).toContain(rowHeight);
+  expect(ready).toContain(rowHeight);
+  expect(loading).not.toContain("$362.27");
+  expect(ready).toContain("$362.27");
 });
 
 it.each(monthlyPlans)(
@@ -184,9 +224,11 @@ it("keeps disabled plans inactive and offers a retry if the price request fails"
         <MonthlyCatalog />
       </QueryClientProvider>,
     );
-  client.setQueryData(monthlyPlansKey, monthlyListings([]));
+  // An alternate strength can be listed while the starting rate is missing.
+  client.setQueryData(monthlyPlansKey, monthlyListings(rows));
   const disabled = renderCatalog();
   expect(disabled.match(/<button[^>]* disabled/g)).toHaveLength(4);
+  expect(disabled).toContain("$362.27");
   expect(disabled).not.toContain("/qualify");
   client.setQueryData(monthlyPlansKey, monthlyListings(rows));
   await expect(

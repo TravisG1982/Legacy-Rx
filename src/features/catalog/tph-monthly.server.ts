@@ -114,6 +114,10 @@ const monthly = new Map([
 ]);
 
 export const tphMonthlyPriceIds = [...monthly.keys()];
+export const tphMonthlyRates = Array.from(monthly, ([priceId, { coverage }]) => ({
+  priceId,
+  states: coveredStates(coverage),
+}));
 
 export function tphMonthlyOffer(priceId: string, allowed?: string[]) {
   const item = monthly.get(priceId);

@@ -2,15 +2,17 @@ import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { brandedMonthlyPriceCents, type BrandedPrice } from "./branded-pricing";
 import { belugaStateCodes } from "./beluga-states";
 import { coversState, monthlyPlans, type PlanId, type PlanListing } from "./monthly-plans";
-import { initialOffers } from "./tph-monthly.server";
+import { initialOffers, tphMonthlyPriceIds, tphMonthlyRates } from "./tph-monthly.server";
 
 type PriceRow = Pick<BrandedPrice, "id" | "amount_cents">;
 
-// Publish only first-order prices and coverage. Keep the provider mapping, offer
-// IDs and price history on the server. A missing row must keep its own place.
+const startingPriceIds = new Set(initialOffers.map(({ priceId }) => priceId));
+
+// Show every mapped strength. Only the configured starting rate opens checkout.
+// Provider mappings, offer IDs and price history stay on the server.
 export function monthlyListings(
   rows: PriceRow[],
-  offers: readonly { priceId: string; states: readonly string[] }[] = initialOffers,
+  offers: readonly { priceId: string; states: readonly string[] }[] = tphMonthlyRates,
 ): PlanListing[] {
   const prices = new Map(rows.map((row) => [row.id, row.amount_cents]));
   return monthlyPlans.map(({ id }) => {
@@ -22,6 +24,7 @@ export function monthlyListings(
         const amountCents = coverage.length && price.success ? price.data : null;
         return {
           strength: key.slice(prefix.length) + " mg",
+          starting: startingPriceIds.has(key),
           amountCents,
           states: amountCents === null ? [] : coverage,
         };
@@ -31,11 +34,10 @@ export function monthlyListings(
 }
 
 export async function readMonthlyListings() {
-  const ids = initialOffers.map(({ priceId }) => priceId);
   const { data, error } = await supabaseAdmin
     .from("branded_monthly_prices")
     .select("id,amount_cents")
-    .in("id", ids);
+    .in("id", tphMonthlyPriceIds);
   if (error || !data) throw new Error("Monthly pricing is unavailable.");
   return monthlyListings(data);
 }

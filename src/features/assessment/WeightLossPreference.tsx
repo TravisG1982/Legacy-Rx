@@ -11,6 +11,7 @@ import {
   doseDisclosure,
   planContents,
   monthlyPlans,
+  startingRate,
   type PlanId,
 } from "@/features/catalog/monthly-plans";
 import { MonthlyRates } from "@/features/catalog/MonthlyCatalog";
@@ -48,6 +49,7 @@ export function WeightLossPreference({
 
   const plan = monthlyPlans.find((item) => item.id === chosen);
   const listing = catalog.listings?.find((item) => item.id === chosen);
+  const starting = startingRate(listing);
   const stateCode = belugaStateCodes[state];
   const canStart = coversState(listing, stateCode);
   if (assessing) {
@@ -98,7 +100,7 @@ export function WeightLossPreference({
       <div className="rounded-xl border border-border px-4 py-3">
         {chosen ? (
           <MonthlyRates
-            rates={listing?.rates}
+            rates={starting ? [starting] : undefined}
             state={stateCode}
             loading={catalog.status === "checking"}
           />

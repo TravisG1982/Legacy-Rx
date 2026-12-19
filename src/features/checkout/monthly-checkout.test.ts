@@ -100,14 +100,20 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("publishes exactly the four test prices from the editor without exposing provider mappings", async () => {
+it("publishes all strengths with four starting prices and keeps provider mappings private", async () => {
   const listings = await readMonthlyListings();
+  expect(listings.map(({ rates }) => rates.length)).toEqual([6, 4, 6, 6]);
   expect(
     listings.map(({ id, rates }) => [
       id,
-      rates.map(({ strength, amountCents }) => [strength, amountCents]),
+      rates
+        .filter((rate) => rate.starting)
+        .map(({ strength, amountCents }) => [strength, amountCents]),
     ]),
   ).toEqual(cases.map(([id, mg, amount]) => [id, [[mg + " mg", amount]]]));
+  expect(listings[1].rates).toContainEqual(
+    expect.objectContaining({ strength: "4 mg", amountCents: 30000, starting: false }),
+  );
   expect(JSON.stringify(listings)).not.toMatch(/patientPreference|medId|offerId|pharmacyId/);
   expect(JSON.stringify(listings)).not.toMatch(/trt_inj|sildenafil|tadalafil|nad\+|fusehealth/i);
   expect(belugaCheckoutOffer("test", "sema", "3")).toBeNull();
@@ -228,7 +234,12 @@ it("keeps the public list independent of Stripe and reads new admin prices", asy
     error: null,
   });
   const listing = await readMonthlyListings();
-  expect(listing.map((l) => l.rates[0].amountCents)).toEqual([null, 32100, null, null]);
+  expect(listing.map((l) => l.rates.find((rate) => rate.starting)?.amountCents)).toEqual([
+    null,
+    32100,
+    null,
+    null,
+  ]);
   expect(await monthlyCheckout("wegovy-tablet")).toBeNull();
 });
 

@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -36,9 +36,10 @@ function walk(dir: string, out: string[] = []): string[] {
 }
 
 describe("shipped sources contain no tracker loaders", () => {
+  const publicDir = join(ROOT, "public");
   const files = [
     ...walk(join(ROOT, "src")),
-    ...walk(join(ROOT, "public")),
+    ...(existsSync(publicDir) ? walk(publicDir) : []),
     join(ROOT, "vite.config.ts"),
     join(ROOT, "vercel.json"),
     join(ROOT, "package.json"),
